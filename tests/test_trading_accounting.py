@@ -386,3 +386,335 @@ class TestEnginePortfolioIntegration:
         assert portfolio.get_balance("binance", "USDT").reserved == Decimal("0")  # type: ignore[union-attr]
         assert portfolio.get_balance("kraken", "BTC").available == Decimal("0.001")  # type: ignore[union-attr]
         assert portfolio.reconcile(checked_at=ts).is_reconciled is True
+
+
+class TestMilestone621AccountingIntegrity:
+    """Regression tests for Milestone 6.2.1 review fixes."""
+
+    def test_buy_fee_explicit_tracking_and_no_double_counting(self) -> None:
+        ledger = PortfolioLedger(
+            "p-fee-cost",
+            {"binance": {"USDT": Decimal("5000")}},
+            created_at=_now(),
+        )
+        e1 = _make_execution(
+            exec_id="buy-1",
+            orders=(_order("o1", "binance", "buy", "0.05"),),
+            fills=(_fill("f1", "o1", "binance", "buy", "0.05", "60000", "0.00005", "BTC"),),
+        )
+        ledger.settle_execution(e1)
+        pos = ledger.positions["binance:BTC/USDT"]
+        assert pos.quantity == Decimal("0.04995")
+        assert pos.cost_basis == Decimal("3000")
+        assert pos.gross_quantity_acquired == Decimal("0.05")
+        assert pos.total_buy_fees_base == Decimal("0.00005")
+        assert pos.total_buy_fees_quote_equivalent == Decimal("3.00000")
+        # All-in average entry price = 3000 / 0.04995 (higher than 60000 due to base fee)
+        assert pos.average_entry_price == Decimal("3000") / Decimal("0.04995")
+        assert pos.average_entry_price > Decimal("60000")
+
+        # Selling exact net acquired quantity at exact breakeven (0 sell fee) yields ~0 P&L
+        breakeven_price = pos.average_entry_price
+        e2 = _make_execution(
+            exec_id="sell-be",
+            orders=(_order("o2", "binance", "sell", "0.04995"),),
+            fills=(
+                PaperFill(
+                    fill_id="f2",
+                    order_id="o2",
+                    exchange_id="binance",
+                    symbol="BTC/USDT",
+                    side="sell",
+                    filled_quantity=Decimal("0.04995"),
+                    fill_price=breakeven_price,
+                    fee_amount=Decimal("0"),
+                    fee_currency="USDT",
+                    filled_at=_now(),
+                ),
+            ),
+        )
+        ledger.settle_execution(e2)
+        pos_closed = ledger.positions["binance:BTC/USDT"]
+        assert pos_closed.quantity == Decimal("0")
+        assert abs(pos_closed.realized_pnl) < Decimal("1e-20")
+        assert ledger.reconcile(checked_at=_now()).is_reconciled is True
+
+    def test_buy_fee_equal_or_above_quantity_is_rejected_without_mutation(self) -> None:
+        ledger = PortfolioLedger(
+            "p-bad-fee",
+            {"binance": {"USDT": Decimal("5000")}},
+            created_at=_now(),
+        )
+        before_entries = len(ledger.entries)
+        e_bad = _make_execution(
+            exec_id="buy-bad-fee",
+            orders=(_order("o1", "binance", "buy", "0.05"),),
+            fills=(_fill("f1", "o1", "binance", "buy", "0.05", "60000", "0.05", "BTC"),),
+        )
+        with pytest.raises(ExecutionValidationError, match="INVALID_BUY_FEE"):
+            ledger.settle_execution(e_bad)
+        assert ledger.get_balance("binance", "USDT").total == Decimal("5000")  # type: ignore[union-attr]
+        assert len(ledger.entries) == before_entries
+        assert ledger.positions == {}
+        assert ledger.reconcile(checked_at=_now()).is_reconciled is True
+
+    def test_excess_sell_from_untracked_initial_inventory_excluded_from_realized_pnl(self) -> None:
+        ledger = PortfolioLedger(
+            "p-excess",
+            {"binance": {"USDT": Decimal("10000"), "BTC": Decimal("0.05")}},
+            created_at=_now(),
+        )
+
+        # Case 1: sell with no tracked position (pure initial inventory)
+        e_init = _make_execution(
+            exec_id="sell-init",
+            orders=(_order("o0", "binance", "sell", "0.02"),),
+            fills=(_fill("f0", "o0", "binance", "sell", "0.02", "60000", "1.2", "USDT"),),
+        )
+        ledger.settle_execution(e_init)
+        p0 = ledger.positions["binance:BTC/USDT"]
+        assert p0.quantity == Decimal("0")
+        assert p0.untracked_sold_quantity == Decimal("0.02")
+        assert p0.realized_pnl == Decimal("0")
+        assert not any(e.entry_type == "realized_pnl_adjustment" for e in ledger.entries)
+
+        # Case 2: buy 0.01 BTC (net 0.00999 BTC) then sell 0.02 BTC (exceeds tracked qty by 0.01001)
+        e_buy = _make_execution(
+            exec_id="buy-track",
+            orders=(_order("o1", "binance", "buy", "0.01"),),
+            fills=(_fill("f1", "o1", "binance", "buy", "0.01", "60000", "0.00001", "BTC"),),
+        )
+        ledger.settle_execution(e_buy)
+        avg_cost = ledger.positions["binance:BTC/USDT"].average_entry_price
+
+        e_excess = _make_execution(
+            exec_id="sell-excess",
+            orders=(_order("o2", "binance", "sell", "0.02"),),
+            fills=(_fill("f2", "o2", "binance", "sell", "0.02", "65000", "1.3", "USDT"),),
+        )
+        ledger.settle_execution(e_excess)
+        p2 = ledger.positions["binance:BTC/USDT"]
+        assert p2.quantity == Decimal("0")
+        assert p2.cost_basis == Decimal("0")
+        assert p2.untracked_sold_quantity == Decimal("0.03001")  # 0.02 + 0.01001
+
+        # Realized P&L reflects ONLY the 0.00999 tracked BTC
+        expected_net_proceeds_tracked = (Decimal("1300") - Decimal("1.3")) * (
+            Decimal("0.00999") / Decimal("0.02")
+        )
+        expected_cost_removed = Decimal("0.00999") * avg_cost
+        assert p2.realized_pnl == expected_net_proceeds_tracked - expected_cost_removed
+        assert ledger.reconcile(checked_at=_now()).is_reconciled is True
+
+    def test_atomicity_failure_on_second_fill_preserves_all_ledger_state(self) -> None:
+        ledger = PortfolioLedger(
+            "p-atom-full",
+            {
+                "binance": {"USDT": Decimal("5000")},
+                "kraken": {"BTC": Decimal("0.02")},
+            },
+            created_at=_now(),
+        )
+        # Pre-seed an existing reservation and capture full internal snapshot
+        ledger.reserve_for_order(
+            _order("o1", "binance", "buy", "0.01"),
+            estimated_price=Decimal("60000"),
+            fee_rate=Decimal("0.001"),
+            execution_id="e-atom",
+            timestamp=_now(),
+        )
+        snap_balances = dict(ledger._balances)
+        snap_positions = dict(ledger._positions)
+        snap_reservations = dict(ledger._reservations)
+        snap_entries = list(ledger._entries)
+        snap_settled = set(ledger._settled_fill_ids)
+        snap_seq = ledger._entry_seq
+
+        # First fill is valid; second fill has unsupported fee currency
+        bad_exec = _make_execution(
+            exec_id="e-atom",
+            orders=(
+                _order("o1", "binance", "buy", "0.01"),
+                _order("o2", "kraken", "sell", "0.01"),
+            ),
+            fills=(
+                _fill("f1", "o1", "binance", "buy", "0.01", "60000", "0.00001", "BTC"),
+                _fill("f2", "o2", "kraken", "sell", "0.01", "61500", "1.0", "BNB"),
+            ),
+        )
+        with pytest.raises(ExecutionValidationError, match="UNSUPPORTED_FEE_CURRENCY"):
+            ledger.settle_execution(bad_exec)
+
+        assert ledger._balances == snap_balances
+        assert ledger._positions == snap_positions
+        assert ledger._reservations == snap_reservations
+        assert ledger._entries == snap_entries
+        assert ledger._settled_fill_ids == snap_settled
+        assert ledger._entry_seq == snap_seq
+        assert ledger.reconcile(checked_at=_now()).is_reconciled is True
+
+    def test_reservation_with_zero_output_currency_balance_settles_fees_cleanly(self) -> None:
+        # Exact QUOTE for buy (0 BTC), exact BASE for sell (0 USDT)
+        ledger = PortfolioLedger(
+            "p-exact-res",
+            {
+                "binance": {"USDT": Decimal("600")},
+                "kraken": {"BTC": Decimal("0.01")},
+            },
+            created_at=_now(),
+        )
+        buy_order = _order("ob", "binance", "buy", "0.01")
+        sell_order = _order("os", "kraken", "sell", "0.01")
+        ledger.reserve_for_order(
+            buy_order,
+            estimated_price=Decimal("60000"),
+            fee_rate=Decimal("0.001"),
+            slippage_buffer_percent=Decimal("0"),
+            execution_id="e-exact",
+            timestamp=_now(),
+        )
+        ledger.reserve_for_order(
+            sell_order,
+            estimated_price=Decimal("61500"),
+            fee_rate=Decimal("0.002"),
+            slippage_buffer_percent=Decimal("0"),
+            execution_id="e-exact",
+            timestamp=_now(),
+        )
+        exec_ok = _make_execution(
+            exec_id="e-exact",
+            orders=(buy_order.model_copy(update={"status": "filled"}), sell_order.model_copy(update={"status": "filled"})),
+            fills=(
+                _fill("fb", "ob", "binance", "buy", "0.01", "60000", "0.00001", "BTC"),
+                _fill("fs", "os", "kraken", "sell", "0.01", "61500", "1.23", "USDT"),
+            ),
+        )
+        ledger.settle_execution(exec_ok)
+        assert ledger.get_balance("binance", "USDT").total == Decimal("0")  # type: ignore[union-attr]
+        assert ledger.get_balance("binance", "BTC").total == Decimal("0.00999")  # type: ignore[union-attr]
+        assert ledger.get_balance("kraken", "BTC").total == Decimal("0")  # type: ignore[union-attr]
+        assert ledger.get_balance("kraken", "USDT").total == Decimal("613.77")  # type: ignore[union-attr]
+        assert ledger.reconcile(checked_at=_now()).is_reconciled is True
+
+    def test_partial_arbitrage_execution_outcome_and_exposure_flags(self) -> None:
+        ts = _now()
+        evaluated = TestEnginePortfolioIntegration()._cross_eval()
+        portfolio = PortfolioLedger(
+            "p-part",
+            {
+                "binance": {"USDT": Decimal("1000")},
+                "kraken": {"BTC": Decimal("0.02")},
+            },
+            created_at=ts,
+        )
+        # Kraken has only 0.005 BTC liquidity (< 0.00999 requested)
+        books = [
+            OrderBookSnapshot(
+                exchange="binance",
+                symbol="BTC/USDT",
+                bids=(OrderBookLevel(price=Decimal("59900"), quantity=Decimal("1")),),
+                asks=(OrderBookLevel(price=Decimal("60000"), quantity=Decimal("1")),),
+                timestamp=ts,
+            ),
+            OrderBookSnapshot(
+                exchange="kraken",
+                symbol="BTC/USDT",
+                bids=(OrderBookLevel(price=Decimal("61500"), quantity=Decimal("0.005")),),
+                asks=(OrderBookLevel(price=Decimal("61600"), quantity=Decimal("1")),),
+                timestamp=ts,
+            ),
+        ]
+        cfg = PaperTradingConfig(
+            enabled=True,
+            starting_balance=Decimal("1000"),
+            base_currency="USDT",
+            fee_mode="exchange_configured",
+            max_execution_slippage_percent=Decimal("1.0"),
+            allow_partial_fills=True,
+        )
+        schedule = FeeSchedule(
+            exchange_taker_fees={"binance": Decimal("0.001"), "kraken": Decimal("0.002")}
+        )
+        engine = PaperTradingEngine(
+            cfg,
+            evaluated,
+            market_snapshot=books,
+            portfolio_ledger=portfolio,
+            fee_schedule=schedule,
+        )
+        req = PaperExecutionRequest(
+            opportunity_id="eng-part-1",
+            risk_decision=evaluated,
+            requested_at=ts,
+        )
+        execution, state = engine.execute_with_portfolio(req, executed_at=ts)
+        assert execution.status == "partially_executed"
+        assert execution.execution_outcome == "partial_with_exposure"
+        assert execution.has_residual_exposure is True
+        assert state.balances["binance:BTC"].total == Decimal("0.00999")
+        assert state.balances["kraken:BTC"].total == Decimal("0.015")
+        assert state.balances["binance:USDT"].reserved == Decimal("0")
+        assert state.balances["kraken:BTC"].reserved == Decimal("0")
+        assert portfolio.reconcile(checked_at=ts).is_reconciled is True
+
+    def test_failed_second_leg_after_filled_first_leg_reports_residual_exposure(self) -> None:
+        ts = _now()
+        evaluated = TestEnginePortfolioIntegration()._cross_eval()
+        portfolio = PortfolioLedger(
+            "p-fexp",
+            {
+                "binance": {"USDT": Decimal("1000")},
+                "kraken": {"BTC": Decimal("0.02")},
+            },
+            created_at=ts,
+        )
+        # Kraken has only 0.005 BTC liquidity with partial fills disabled -> leg 1 fills, leg 2 fails
+        books = [
+            OrderBookSnapshot(
+                exchange="binance",
+                symbol="BTC/USDT",
+                bids=(OrderBookLevel(price=Decimal("59900"), quantity=Decimal("1")),),
+                asks=(OrderBookLevel(price=Decimal("60000"), quantity=Decimal("1")),),
+                timestamp=ts,
+            ),
+            OrderBookSnapshot(
+                exchange="kraken",
+                symbol="BTC/USDT",
+                bids=(OrderBookLevel(price=Decimal("61500"), quantity=Decimal("0.005")),),
+                asks=(OrderBookLevel(price=Decimal("61600"), quantity=Decimal("1")),),
+                timestamp=ts,
+            ),
+        ]
+        cfg = PaperTradingConfig(
+            enabled=True,
+            starting_balance=Decimal("1000"),
+            base_currency="USDT",
+            fee_mode="exchange_configured",
+            max_execution_slippage_percent=Decimal("1.0"),
+            allow_partial_fills=False,
+        )
+        schedule = FeeSchedule(
+            exchange_taker_fees={"binance": Decimal("0.001"), "kraken": Decimal("0.002")}
+        )
+        engine = PaperTradingEngine(
+            cfg,
+            evaluated,
+            market_snapshot=books,
+            portfolio_ledger=portfolio,
+            fee_schedule=schedule,
+        )
+        req = PaperExecutionRequest(
+            opportunity_id="eng-fexp-1",
+            risk_decision=evaluated,
+            requested_at=ts,
+        )
+        execution, state = engine.execute_with_portfolio(req, executed_at=ts)
+        assert execution.status == "failed"
+        assert execution.execution_outcome == "failed_with_exposure"
+        assert execution.has_residual_exposure is True
+        # Leg 1 actual fill is preserved and settled, not fabricated or reversed
+        assert state.balances["binance:BTC"].total == Decimal("0.00999")
+        assert state.balances["kraken:BTC"].total == Decimal("0.02")
+        assert state.balances["kraken:BTC"].reserved == Decimal("0")
+        assert portfolio.reconcile(checked_at=ts).is_reconciled is True
+

@@ -164,7 +164,21 @@ class PortfolioLedgerEntry(BaseModel):
 
 
 class Position(BaseModel):
-    """Immutable spot position tracked independently per ``(exchange_id, symbol)``."""
+    """Immutable spot position tracked independently per ``(exchange_id, symbol)``.
+
+    Average-cost convention (all-in, no double-counting):
+        - ``quantity`` is the **net** base quantity held after deducting
+          base-denominated buy fees.
+        - ``cost_basis`` is the actual quote currency spent on tracked buys.
+        - ``average_entry_price = cost_basis / quantity`` represents the true
+          breakeven price per net base unit held.
+        - Base-denominated buy fees are recorded explicitly in
+          ``total_buy_fees_base`` and ``total_buy_fees_quote_equivalent``
+          without double-counting them into ``cost_basis``.
+        - Sells exceeding the tracked spot ``quantity`` (e.g. pre-existing
+          initial inventory) are recorded in ``untracked_sold_quantity`` and
+          excluded from average-cost ``realized_pnl``.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
@@ -175,6 +189,10 @@ class Position(BaseModel):
     quantity: Decimal = Field(..., ge=Decimal("0"))
     average_entry_price: Decimal = Field(..., ge=Decimal("0"))
     cost_basis: Decimal = Field(..., ge=Decimal("0"))
+    gross_quantity_acquired: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    total_buy_fees_base: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    total_buy_fees_quote_equivalent: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    untracked_sold_quantity: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
     realized_pnl: Decimal = Field(default=Decimal("0"))
     unrealized_pnl: Decimal | None = Field(default=None)
     updated_at: datetime
@@ -193,6 +211,10 @@ class Position(BaseModel):
         "quantity",
         "average_entry_price",
         "cost_basis",
+        "gross_quantity_acquired",
+        "total_buy_fees_base",
+        "total_buy_fees_quote_equivalent",
+        "untracked_sold_quantity",
         "realized_pnl",
         mode="before",
     )
@@ -805,17 +827,33 @@ class PortfolioLedger:
                         description=f"Buy taker fee {fill.fee_amount} {base}",
                     )
 
-                # Update average-cost position
+                # Update average-cost position (all-in net acquired quantity, no double-counting)
+                if fill.fee_amount >= fill.filled_quantity:
+                    raise ExecutionValidationError(
+                        f"INVALID_BUY_FEE: buy fee ({fill.fee_amount} {base}) must be strictly "
+                        f"less than filled_quantity ({fill.filled_quantity} {base}) for fill '{fill.fill_id}'."
+                    )
                 pos_key = (ex, fill.symbol)
                 existing_pos = work_positions.get(pos_key)
                 net_base = fill.filled_quantity - fill.fee_amount
+                buy_fee_quote_equiv = fill.fee_amount * fill.fill_price
                 if existing_pos is None:
                     new_qty = net_base
                     new_cost = notional
+                    new_gross = fill.filled_quantity
+                    new_fees_base = fill.fee_amount
+                    new_fees_quote = buy_fee_quote_equiv
+                    new_untracked = Decimal("0")
                     new_realized = Decimal("0")
                 else:
                     new_qty = existing_pos.quantity + net_base
                     new_cost = existing_pos.cost_basis + notional
+                    new_gross = existing_pos.gross_quantity_acquired + fill.filled_quantity
+                    new_fees_base = existing_pos.total_buy_fees_base + fill.fee_amount
+                    new_fees_quote = (
+                        existing_pos.total_buy_fees_quote_equivalent + buy_fee_quote_equiv
+                    )
+                    new_untracked = existing_pos.untracked_sold_quantity
                     new_realized = existing_pos.realized_pnl
                 new_avg = new_cost / new_qty if new_qty > Decimal("0") else Decimal("0")
                 work_positions[pos_key] = Position(
@@ -826,6 +864,10 @@ class PortfolioLedger:
                     quantity=new_qty,
                     average_entry_price=new_avg,
                     cost_basis=new_cost,
+                    gross_quantity_acquired=new_gross,
+                    total_buy_fees_base=new_fees_base,
+                    total_buy_fees_quote_equivalent=new_fees_quote,
+                    untracked_sold_quantity=new_untracked,
                     realized_pnl=new_realized,
                     unrealized_pnl=None,
                     updated_at=ts,
@@ -899,15 +941,18 @@ class PortfolioLedger:
                         description=f"Sell taker fee {fill.fee_amount} {quote}",
                     )
 
-                # Update position and realized P&L (average-cost basis)
+                # Update position and realized P&L (average-cost basis).
+                # Any quantity sold beyond the tracked spot position is explicitly
+                # recorded in untracked_sold_quantity and excluded from realized P&L.
                 pos_key = (ex, fill.symbol)
                 existing_pos = work_positions.get(pos_key)
-                if existing_pos is not None and existing_pos.quantity > Decimal("0"):
-                    closed_qty = (
-                        fill.filled_quantity
-                        if fill.filled_quantity < existing_pos.quantity
-                        else existing_pos.quantity
-                    )
+                tracked_qty = existing_pos.quantity if existing_pos is not None else Decimal("0")
+                closed_qty = (
+                    fill.filled_quantity if fill.filled_quantity < tracked_qty else tracked_qty
+                )
+                excess_qty = fill.filled_quantity - closed_qty
+
+                if existing_pos is not None and closed_qty > Decimal("0"):
                     cost_removed = closed_qty * existing_pos.average_entry_price
                     net_proceeds_for_closed = (notional - fill.fee_amount) * (
                         closed_qty / fill.filled_quantity
@@ -930,6 +975,10 @@ class PortfolioLedger:
                         quantity=new_qty,
                         average_entry_price=new_avg,
                         cost_basis=new_cost,
+                        gross_quantity_acquired=existing_pos.gross_quantity_acquired,
+                        total_buy_fees_base=existing_pos.total_buy_fees_base,
+                        total_buy_fees_quote_equivalent=existing_pos.total_buy_fees_quote_equivalent,
+                        untracked_sold_quantity=existing_pos.untracked_sold_quantity + excess_qty,
                         realized_pnl=existing_pos.realized_pnl + pnl_delta,
                         unrealized_pnl=None,
                         updated_at=ts,
@@ -941,8 +990,35 @@ class PortfolioLedger:
                         amount=pnl_delta,
                         order_id=fill.order_id,
                         fill_id=fill.fill_id,
-                        description=f"Realized P&L (avg cost) for {fill.symbol}",
+                        description=(
+                            f"Realized P&L (avg cost) for {closed_qty} {base} of {fill.symbol}"
+                        ),
                     )
+                elif excess_qty > Decimal("0"):
+                    # No tracked long quantity to close: record excess explicitly without
+                    # fabricating an average-cost realized P&L entry.
+                    if existing_pos is None:
+                        work_positions[pos_key] = Position(
+                            exchange_id=ex,
+                            symbol=fill.symbol,
+                            base_currency=base,
+                            quote_currency=quote,
+                            quantity=Decimal("0"),
+                            average_entry_price=Decimal("0"),
+                            cost_basis=Decimal("0"),
+                            untracked_sold_quantity=excess_qty,
+                            realized_pnl=Decimal("0"),
+                            unrealized_pnl=None,
+                            updated_at=ts,
+                        )
+                    else:
+                        work_positions[pos_key] = existing_pos.model_copy(
+                            update={
+                                "untracked_sold_quantity": existing_pos.untracked_sold_quantity + excess_qty,
+                                "unrealized_pnl": None,
+                                "updated_at": ts,
+                            }
+                        )
 
             work_settled_fills.add(fill.fill_id)
 

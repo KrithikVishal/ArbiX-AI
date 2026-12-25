@@ -480,6 +480,34 @@ class PaperExecution(BaseModel):
 
         return self
 
+    @property
+    def has_residual_exposure(self) -> bool:
+        """Return True if any fill executed while the execution did not fully complete."""
+        return bool(self.fills) and self.status != "completed"
+
+    @property
+    def execution_outcome(self) -> str:
+        """Classify the execution result explicitly for arbitrage reporting.
+
+        Returns one of:
+            - ``completed``: all orders fully filled with no failures.
+            - ``partial_with_exposure``: some fills executed, no failure reasons yet.
+            - ``failed_with_exposure``: terminal failure after one or more fills executed.
+            - ``failed_no_fills``: terminal failure with zero fills executed.
+            - ``cancelled_with_exposure``: cancelled after one or more fills executed.
+            - ``cancelled_no_fills``: cancelled with zero fills executed.
+            - ``pending``: no fills and not terminal.
+        """
+        if self.status == "completed":
+            return "completed"
+        if self.status == "partially_executed":
+            return "partial_with_exposure"
+        if self.status == "failed":
+            return "failed_with_exposure" if self.fills else "failed_no_fills"
+        if self.status == "cancelled":
+            return "cancelled_with_exposure" if self.fills else "cancelled_no_fills"
+        return "pending"
+
 
 class ExecutionSummary(BaseModel):
     """Deeply immutable aggregate summary across one or more paper executions.
