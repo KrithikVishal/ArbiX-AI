@@ -9,10 +9,24 @@ from app.risk.integration import (
 )
 from app.risk.models import RiskAssessment, RiskContext, RiskStatus
 from app.risk.policy import RiskPolicy
+from app.risk.portfolio import PortfolioRiskEngine
+from app.risk.portfolio_models import (
+    CandidateOrdering,
+    PortfolioCandidateResult,
+    PortfolioDecisionStatus,
+    PortfolioRiskResult,
+    PortfolioRiskState,
+)
 
 __all__ = [
+    "CandidateOrdering",
     "EvaluatedOpportunity",
     "FeeSchedule",
+    "PortfolioCandidateResult",
+    "PortfolioDecisionStatus",
+    "PortfolioRiskEngine",
+    "PortfolioRiskResult",
+    "PortfolioRiskState",
     "RiskAssessment",
     "RiskContext",
     "RiskEngine",

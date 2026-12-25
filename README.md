@@ -219,6 +219,19 @@ pytest -m integration -v
     --daily-pnl 0 --open-exposure 0
   ```
   When enabled, JSON reports written to `data/scans/` contain `{"opportunity": ..., "risk_assessment": ...}` entries for every evaluated opportunity (including rejected ones).
+- **Portfolio-level risk screening (Milestone 5.2 — `app/risk/portfolio_models.py`, `app/risk/portfolio.py`):**
+  - Screens a collection of opportunities sequentially using `PortfolioRiskEngine`, tracking simulated aggregate exposure and hypothetical `projected_daily_pnl` while keeping individual `RiskAssessment` decisions separate and immutable.
+  - **Realized vs. projected P&L:** `initial_daily_pnl` and `current_daily_pnl` represent realized/externally supplied P&L and are never altered by hypothetical approvals. `projected_daily_pnl` is strictly hypothetical and never masks an existing daily loss-limit breach. Exposure is simulated screening exposure, NOT reserved capital.
+  - **Candidate ordering (`--candidate-ordering`):** Supports `input` (default), `net-profit-desc`, and `net-return-desc` (ties broken deterministically by original input index). Because aggregate capacity is finite, different orderings can produce different approved sets.
+  - **Portfolio CLI example** (all risk policy and context flags are required; never enabled automatically):
+    ```powershell
+    python run.py --scan-cross-exchange --investment 9000 `
+      --exchange-fee binance=0.001 --exchange-fee kraken=0.002 `
+      --enable-portfolio-risk --candidate-ordering net-profit-desc `
+      --risk-currency USDT --max-trade-notional 10000 --max-daily-loss 100 `
+      --max-open-exposure 15000 --risk-min-net-profit 1 --risk-min-net-return-percent 0.30 `
+      --daily-pnl 0 --open-exposure 0
+    ```
 
 ---
 

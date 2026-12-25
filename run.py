@@ -43,6 +43,7 @@ from app.risk.fees import FeeSchedule
 from app.risk.integration import evaluate_opportunities
 from app.risk.models import RiskContext
 from app.risk.policy import RiskPolicy
+from app.risk.portfolio import PortfolioRiskEngine
 from app.strategies.cross_exchange import CrossExchangeArbitrageEngine
 from app.strategies.triangular import TriangularArbitrageEngine
 
@@ -142,7 +143,11 @@ def _resolve_risk_components(
         ("--daily-pnl", args.daily_pnl),
         ("--open-exposure", args.open_exposure),
     ]
-    requested = bool(args.enable_risk_check) or any(val is not None for _flag, val in required_flags)
+    requested = (
+        bool(args.enable_risk_check)
+        or bool(args.enable_portfolio_risk)
+        or any(val is not None for _flag, val in required_flags)
+    )
     if not requested:
         return None
 
@@ -248,6 +253,20 @@ def _build_parser() -> argparse.ArgumentParser:
         "--enable-risk-check",
         action="store_true",
         help="Enable separate pre-trade RiskEngine evaluation on scanned opportunities.",
+    )
+    risk_group.add_argument(
+        "--enable-portfolio-risk",
+        action="store_true",
+        help=(
+            "Enable sequential portfolio-level risk screening (requires all risk "
+            "policy and context flags; never enabled automatically)."
+        ),
+    )
+    risk_group.add_argument(
+        "--candidate-ordering",
+        choices=("input", "net-profit-desc", "net-return-desc"),
+        default="input",
+        help="Deterministic candidate ordering for portfolio screening (default: input).",
     )
     risk_group.add_argument(
         "--risk-currency",
@@ -421,6 +440,57 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         evaluated = None
         report_path = None
+        if risk_components is not None and args.enable_portfolio_risk:
+            risk_engine, risk_context = risk_components
+            portfolio_engine = PortfolioRiskEngine(risk_engine, risk_context)
+            portfolio_result = portfolio_engine.evaluate_portfolio(
+                opportunities, ordering=args.candidate_ordering
+            )
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+            report_path = _save_json_atomic(
+                args.output_dir / f"triangular_portfolio_{stamp}.json",
+                {
+                    "snapshot_path": str(snapshot_path),
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "risk_evaluation_enabled": True,
+                    "portfolio_risk_enabled": True,
+                    **portfolio_result.model_dump(mode="json"),
+                },
+            )
+            print(f"Snapshot loaded       : {snapshot_path}")
+            print(f"Report saved          : {report_path}")
+            print(f"Candidate ordering    : {portfolio_result.candidate_ordering}")
+            print(f"Total candidates      : {portfolio_result.total_candidates}")
+            print(f"Portfolio approved    : {portfolio_result.approved_count}")
+            print(f"Portfolio rejected    : {portfolio_result.rejected_count}")
+            print(
+                f"Exposure (simulated)  : {portfolio_result.initial_state.current_open_exposure} "
+                f"-> {portfolio_result.final_state.current_open_exposure} "
+                f"{portfolio_result.final_state.currency}"
+            )
+            print(
+                f"Daily P&L (realized)  : {portfolio_result.final_state.current_daily_pnl} "
+                f"{portfolio_result.final_state.currency}"
+            )
+            print(
+                f"Daily P&L (projected) : {portfolio_result.final_state.projected_daily_pnl} "
+                f"{portfolio_result.final_state.currency} (HYPOTHETICAL)"
+            )
+            print("-" * 72)
+            for cand in portfolio_result.evaluated_opportunities:
+                print(
+                    f"[PORTFOLIO:{cand.portfolio_status.upper()}] "
+                    f"[INDIVIDUAL:{cand.risk_assessment.risk_status.upper()}] "
+                    f"idx={cand.original_index} | notional={cand.proposed_notional} | "
+                    f"exp_after={cand.exposure_after_decision} | "
+                    f"proj_pnl_after={cand.projected_daily_pnl_after_decision}"
+                )
+                for reason in cand.risk_assessment.rejection_reasons:
+                    print(f"    risk_reason: {reason}")
+                for reason in cand.portfolio_rejection_reasons:
+                    print(f"    portfolio_reason: {reason}")
+            return 0
+
         if risk_components is not None:
             risk_engine, risk_context = risk_components
             evaluated = evaluate_opportunities(opportunities, risk_engine, risk_context)
@@ -556,6 +626,56 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         evaluated = None
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        if risk_components is not None and args.enable_portfolio_risk:
+            risk_engine, risk_context = risk_components
+            portfolio_engine = PortfolioRiskEngine(risk_engine, risk_context)
+            portfolio_result = portfolio_engine.evaluate_portfolio(
+                opportunities, ordering=args.candidate_ordering
+            )
+            report_path = _save_json_atomic(
+                args.output_dir / f"cross_exchange_portfolio_{stamp}.json",
+                {
+                    "snapshot_path": str(snapshot_path),
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "risk_evaluation_enabled": True,
+                    "portfolio_risk_enabled": True,
+                    **portfolio_result.model_dump(mode="json"),
+                },
+            )
+            print(f"Snapshot loaded       : {snapshot_path}")
+            print(f"Report saved          : {report_path}")
+            print(f"Candidate ordering    : {portfolio_result.candidate_ordering}")
+            print(f"Total candidates      : {portfolio_result.total_candidates}")
+            print(f"Portfolio approved    : {portfolio_result.approved_count}")
+            print(f"Portfolio rejected    : {portfolio_result.rejected_count}")
+            print(
+                f"Exposure (simulated)  : {portfolio_result.initial_state.current_open_exposure} "
+                f"-> {portfolio_result.final_state.current_open_exposure} "
+                f"{portfolio_result.final_state.currency}"
+            )
+            print(
+                f"Daily P&L (realized)  : {portfolio_result.final_state.current_daily_pnl} "
+                f"{portfolio_result.final_state.currency}"
+            )
+            print(
+                f"Daily P&L (projected) : {portfolio_result.final_state.projected_daily_pnl} "
+                f"{portfolio_result.final_state.currency} (HYPOTHETICAL)"
+            )
+            print("-" * 72)
+            for cand in portfolio_result.evaluated_opportunities:
+                print(
+                    f"[PORTFOLIO:{cand.portfolio_status.upper()}] "
+                    f"[INDIVIDUAL:{cand.risk_assessment.risk_status.upper()}] "
+                    f"idx={cand.original_index} | notional={cand.proposed_notional} | "
+                    f"exp_after={cand.exposure_after_decision} | "
+                    f"proj_pnl_after={cand.projected_daily_pnl_after_decision}"
+                )
+                for reason in cand.risk_assessment.rejection_reasons:
+                    print(f"    risk_reason: {reason}")
+                for reason in cand.portfolio_rejection_reasons:
+                    print(f"    portfolio_reason: {reason}")
+            return 0
+
         if risk_components is not None:
             risk_engine, risk_context = risk_components
             evaluated = evaluate_opportunities(opportunities, risk_engine, risk_context)
