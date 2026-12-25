@@ -4,7 +4,10 @@ from app.strategies.cycle_finder import TriangularCycle, TriangularLeg, find_tri
 from app.strategies.opportunity import (
     ConstraintCheckStatus,
     ConversionLegResult,
+    ExecutionEligibility,
     MarketConstraints,
+    PrecisionMode,
+    ResidualBalance,
     TriangularOpportunity,
 )
 from app.strategies.triangular import (
@@ -17,7 +20,10 @@ __all__ = [
     "ConstraintCheckStatus",
     "ConversionError",
     "ConversionLegResult",
+    "ExecutionEligibility",
     "MarketConstraints",
+    "PrecisionMode",
+    "ResidualBalance",
     "TriangularArbitrageEngine",
     "TriangularCycle",
     "TriangularLeg",

@@ -21,7 +21,7 @@ from typing import Sequence
 
 from app import __version__
 from app.config import get_settings
-from app.data.collector import DEFAULT_SYMBOLS, MarketDataCollector
+from app.data.collector import DEFAULT_SYMBOLS, DEFAULT_TRIANGULAR_SYMBOLS, MarketDataCollector
 from app.data.storage import DEFAULT_SNAPSHOT_DIR, SnapshotStorage
 from app.data.validator import MarketDataValidator
 from app.exchanges.factory import ExchangeFactory
@@ -78,8 +78,21 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--symbols",
         nargs="+",
-        default=list(DEFAULT_SYMBOLS),
-        help="Trading pairs to fetch (default: BTC/USDT ETH/USDT).",
+        default=None,
+        help="Custom trading pairs to fetch (overrides default universe).",
+    )
+    parser.add_argument(
+        "--triangular-universe",
+        action="store_true",
+        help=(
+            "Use the default triangular market universe "
+            f"({', '.join(DEFAULT_TRIANGULAR_SYMBOLS)}) instead of BTC/USDT + ETH/USDT."
+        ),
+    )
+    parser.add_argument(
+        "--discover-markets",
+        action="store_true",
+        help="Load exchange spot markets once to skip unsupported symbols per exchange.",
     )
     parser.add_argument(
         "--snapshot-dir",
@@ -108,13 +121,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     factory = ExchangeFactory()
 
     if args.collect:
+        if args.symbols is not None:
+            selected_symbols: Sequence[str] = args.symbols
+        elif args.triangular_universe:
+            selected_symbols = DEFAULT_TRIANGULAR_SYMBOLS
+        else:
+            selected_symbols = DEFAULT_SYMBOLS
+
         logger = configure_logging(log_file=args.log_file)
         collector = MarketDataCollector.from_settings(
             settings,
             exchange_names=args.exchanges,
             factory=factory,
-            symbols=args.symbols,
+            symbols=selected_symbols,
             order_book_limit=args.order_book_limit,
+            filter_by_exchange_markets=True,
+            discover_markets=args.discover_markets,
             logger=logger,
         )
         try:
@@ -126,6 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         saved_path = storage.save_snapshot(snapshot)
 
         print(f"Snapshot saved        : {saved_path}")
+        print(f"Symbols requested     : {', '.join(selected_symbols)}")
         print(f"Valid tickers         : {len(snapshot.tickers)}")
         print(f"Valid order books     : {len(snapshot.order_books)}")
         print(f"Errors recorded       : {len(snapshot.errors)}")
@@ -160,7 +183,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         print(f"Snapshot loaded       : {snapshot_path}")
         print(f"Cycles evaluated      : {len(opportunities)}")
-        print(f"Profitable cycles     : {sum(1 for o in opportunities if o.is_profitable)}")
+        print(
+            "Mathematically profit : "
+            f"{sum(1 for o in opportunities if o.is_mathematically_profitable)}"
+        )
+        print(
+            "Execution eligible    : "
+            f"{sum(1 for o in opportunities if o.execution_eligibility == 'eligible')}"
+        )
+        print(
+            "Unverified (no meta)  : "
+            f"{sum(1 for o in opportunities if o.execution_eligibility == 'unverified')}"
+        )
         print(f"Taker fee rate/leg    : {args.fee_rate}")
         print(f"Min profit (%)        : {settings.MIN_PROFIT_PERCENT}")
         print("-" * 72)
@@ -168,7 +202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("No valid triangular cycles found in snapshot.")
             return 0
         for opp in opportunities:
-            status = "PROFITABLE" if opp.is_profitable else "REJECTED"
+            math_status = "MATH_PROFIT" if opp.is_mathematically_profitable else "NOT_PROFITABLE"
             net_ret = (
                 f"{opp.net_return_percent:.4f}%"
                 if opp.net_return_percent is not None
@@ -180,8 +214,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else "N/A"
             )
             print(
-                f"[{status}] {opp.exchange} | {opp.path} | "
-                f"net={net_prof} ({net_ret}) | constraints={opp.constraints_status}"
+                f"[{opp.execution_eligibility.upper()}] [{math_status}] "
+                f"{opp.exchange} | {opp.path} | net={net_prof} ({net_ret}) | "
+                f"constraints={opp.constraints_status} | residuals={len(opp.residual_balances)}"
             )
             for reason in opp.rejection_reasons:
                 print(f"    reason: {reason}")

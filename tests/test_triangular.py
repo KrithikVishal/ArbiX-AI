@@ -194,8 +194,11 @@ class TestTriangularOpportunityEvaluation:
         assert opp.net_profit is not None and opp.net_profit > Decimal("0")
         assert opp.net_profit == opp.final_balance - opp.initial_investment
         assert opp.net_profit == opp.gross_profit - opp.total_fees
+        assert opp.is_mathematically_profitable is True
+        assert opp.is_profitable is True
         assert opp.constraints_status == "unavailable"
-        assert opp.rejection_reasons == ()
+        assert opp.execution_eligibility == "unverified"
+        assert any("CONSTRAINTS_UNAVAILABLE" in r for r in opp.rejection_reasons)
 
         # Verify JSON serialization preserves Decimal values cleanly as strings.
         payload = json.loads(opp.model_dump_json())
@@ -359,5 +362,6 @@ class TestTriangularOpportunityEvaluation:
         )
         assert exit_code == 0
         out = capsys.readouterr().out
-        assert "PROFITABLE" in out
+        assert "MATH_PROFIT" in out
+        assert "UNVERIFIED" in out
         assert "USDT -> BTC -> ETH -> USDT" in out

@@ -2,6 +2,7 @@
 
 from app.data.collector import (
     DEFAULT_SYMBOLS,
+    DEFAULT_TRIANGULAR_SYMBOLS,
     CollectionError,
     CollectionSnapshot,
     MarketDataCollector,
@@ -19,6 +20,7 @@ __all__ = [
     "CollectionError",
     "CollectionSnapshot",
     "DEFAULT_SYMBOLS",
+    "DEFAULT_TRIANGULAR_SYMBOLS",
     "ExchangeStatus",
     "MarketDataCollector",
     "MarketDataValidationError",

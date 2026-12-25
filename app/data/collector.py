@@ -31,6 +31,13 @@ from app.exchanges.base import (
 from app.exchanges.factory import ExchangeFactory
 
 DEFAULT_SYMBOLS: tuple[str, ...] = ("BTC/USDT", "ETH/USDT")
+DEFAULT_TRIANGULAR_SYMBOLS: tuple[str, ...] = (
+    "BTC/USDT",
+    "ETH/USDT",
+    "ETH/BTC",
+    "BNB/USDT",
+    "BNB/BTC",
+)
 
 CollectionErrorCode = Literal[
     "NETWORK_TIMEOUT",
@@ -112,6 +119,8 @@ class MarketDataCollector:
         validator: MarketDataValidator | None = None,
         symbols: Sequence[str] = DEFAULT_SYMBOLS,
         order_book_limit: int = 20,
+        filter_by_exchange_markets: bool = False,
+        discover_markets: bool = False,
         logger: logging.Logger | None = None,
     ) -> None:
         if order_book_limit <= 0:
@@ -123,6 +132,8 @@ class MarketDataCollector:
         self._adapters: tuple[ExchangeAdapter, ...] = tuple(adapters)
         self._symbols: tuple[str, ...] = normalized_symbols
         self._order_book_limit = order_book_limit
+        self._filter_by_exchange_markets = filter_by_exchange_markets
+        self._discover_markets = discover_markets
         self._validator = validator or MarketDataValidator()
         self._logger = logger or logging.getLogger("arbix_ai.collector")
 
@@ -135,6 +146,8 @@ class MarketDataCollector:
         factory: ExchangeFactory | None = None,
         symbols: Sequence[str] = DEFAULT_SYMBOLS,
         order_book_limit: int = 20,
+        filter_by_exchange_markets: bool = False,
+        discover_markets: bool = False,
         logger: logging.Logger | None = None,
     ) -> "MarketDataCollector":
         """Create a collector configured from validated Settings."""
@@ -158,6 +171,8 @@ class MarketDataCollector:
             validator=validator,
             symbols=symbols,
             order_book_limit=order_book_limit,
+            filter_by_exchange_markets=filter_by_exchange_markets,
+            discover_markets=discover_markets,
             logger=log,
         )
 
@@ -415,7 +430,25 @@ class MarketDataCollector:
                     )
                     continue
 
-            for symbol in self._symbols:
+            symbols_to_fetch = self._symbols
+            if self._filter_by_exchange_markets or self._discover_markets:
+                supported = adapter.get_supported_symbols(load_if_needed=self._discover_markets)
+                if supported is not None:
+                    supported_set = set(supported)
+                    filtered = tuple(sym for sym in self._symbols if sym in supported_set)
+                    skipped = tuple(sym for sym in self._symbols if sym not in supported_set)
+                    if skipped:
+                        self._logger.info(
+                            "Skipped unsupported symbols for exchange",
+                            extra={
+                                "event": "symbols_skipped_unsupported",
+                                "exchange": adapter.name,
+                                "skipped": list(skipped),
+                            },
+                        )
+                    symbols_to_fetch = filtered
+
+            for symbol in symbols_to_fetch:
                 ticker, ticker_err = self.collect_ticker(adapter, symbol, now=now)
                 if ticker is not None:
                     tickers.append(ticker)

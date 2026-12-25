@@ -5,6 +5,13 @@ Never uses last-traded prices to detect profitability; every conversion leg walk
 real order-book levels on the correct side of the book:
 - ``BASE -> QUOTE`` (``sell_base``): executes against **bids** (descending price).
 - ``QUOTE -> BASE`` (``buy_base``): executes against **asks** (ascending price).
+
+Accounting rules (Milestone 3.1):
+- Tracks requested vs executed input/notional amounts and residual unspent input.
+- On buy-side precision rounding, re-walks asks for the exact rounded base
+  quantity so unspent quote is retained as residual balance instead of discarded.
+- Distinguishes mathematical profitability, market-constraint verification, and
+  overall execution eligibility.
 """
 
 from __future__ import annotations
@@ -26,7 +33,9 @@ from app.strategies.cycle_finder import (
 from app.strategies.opportunity import (
     ConstraintCheckStatus,
     ConversionLegResult,
+    ExecutionEligibility,
     MarketConstraints,
+    ResidualBalance,
     TriangularOpportunity,
 )
 
@@ -40,9 +49,43 @@ class ConversionError(ValueError):
         super().__init__(f"[{code}] {message}")
 
 
-def _round_down_precision(value: Decimal, decimals: int) -> Decimal:
-    quant = Decimal("1") if decimals == 0 else Decimal("1").scaleb(-decimals)
-    return value.quantize(quant, rounding=ROUND_DOWN)
+def _round_down_amount(
+    value: Decimal,
+    precision: Decimal | int,
+    mode: str | None,
+) -> Decimal:
+    """Round ``value`` down according to an explicit precision mode.
+
+    Supported modes:
+    - ``"decimal_places"``: ``precision`` is a non-negative integer count of decimals.
+    - ``"tick_size"``: ``precision`` is a positive Decimal step size.
+    """
+    if mode == "decimal_places":
+        dec_p = Decimal(str(precision))
+        if not dec_p.is_finite() or dec_p < Decimal("0") or dec_p != dec_p.to_integral_value():
+            raise ConversionError(
+                "UNSUPPORTED_PRECISION_MODE",
+                f"Invalid decimal_places precision value: {precision!r}.",
+            )
+        decimals = int(dec_p)
+        quant = Decimal("1") if decimals == 0 else Decimal("1").scaleb(-decimals)
+        return value.quantize(quant, rounding=ROUND_DOWN)
+
+    if mode == "tick_size":
+        step = precision if isinstance(precision, Decimal) else Decimal(str(precision))
+        if not step.is_finite() or step <= Decimal("0"):
+            raise ConversionError(
+                "UNSUPPORTED_PRECISION_MODE",
+                f"Invalid tick_size precision value: {precision!r}.",
+            )
+        # Exact Decimal floor division avoids float drift.
+        steps = (value / step).to_integral_value(rounding=ROUND_DOWN)
+        return steps * step
+
+    raise ConversionError(
+        "UNSUPPORTED_PRECISION_MODE",
+        f"Unsupported or ambiguous precision mode: {mode!r}.",
+    )
 
 
 def _walk_bids_sell_base(
@@ -135,6 +178,74 @@ def _walk_asks_buy_base(
     return base_received, quote_consumed, levels_consumed
 
 
+def _walk_asks_for_exact_base(
+    levels: Sequence[OrderBookLevel],
+    target_base: Decimal,
+) -> tuple[Decimal, int]:
+    """Consume ask levels (ascending) to buy exactly ``target_base`` units.
+
+    Returns ``(exact_quote_cost, levels_consumed)``.
+    """
+    if not levels:
+        raise ConversionError("EMPTY_ORDER_BOOK", "Order book asks side is empty.")
+
+    sorted_asks = sorted(levels, key=lambda lvl: lvl.price)
+    remaining_base = target_base
+    quote_cost = Decimal("0")
+    levels_consumed = 0
+
+    for level in sorted_asks:
+        if level.price <= Decimal("0") or level.quantity < Decimal("0"):
+            raise ConversionError(
+                "INVALID_ORDER_BOOK_LEVEL",
+                f"Invalid ask level: price={level.price}, quantity={level.quantity}.",
+            )
+        if level.quantity == Decimal("0"):
+            continue
+        take_base = min(remaining_base, level.quantity)
+        quote_cost += take_base * level.price
+        remaining_base -= take_base
+        levels_consumed += 1
+        if remaining_base == Decimal("0"):
+            break
+
+    if remaining_base > Decimal("0"):
+        raise ConversionError(
+            "INSUFFICIENT_LIQUIDITY",
+            f"Insufficient ask liquidity for exact base quantity {target_base}: "
+            f"short by {remaining_base} base units.",
+        )
+
+    return quote_cost, levels_consumed
+
+
+def _estimate_asset_value_in_start_asset(
+    asset: str,
+    amount: Decimal,
+    start_asset: str,
+    order_books: Mapping[str, OrderBookSnapshot],
+) -> Decimal | None:
+    """Conservatively value a residual intermediate asset in ``start_asset``.
+
+    Uses best bid for ``ASSET/START`` or inverse best ask for ``START/ASSET``.
+    Returns ``None`` if no direct order book is available.
+    """
+    if amount <= Decimal("0"):
+        return Decimal("0")
+    if asset == start_asset:
+        return amount
+
+    direct = order_books.get(f"{asset}/{start_asset}")
+    if direct is not None and direct.best_bid is not None and direct.best_bid > Decimal("0"):
+        return amount * direct.best_bid
+
+    inverse = order_books.get(f"{start_asset}/{asset}")
+    if inverse is not None and inverse.best_ask is not None and inverse.best_ask > Decimal("0"):
+        return amount / inverse.best_ask
+
+    return None
+
+
 def convert_using_order_book(
     order_book: OrderBookSnapshot,
     *,
@@ -149,8 +260,9 @@ def convert_using_order_book(
     - ``input_asset == BASE`` -> ``sell_base`` against **bids**
     - ``input_asset == QUOTE`` -> ``buy_base`` against **asks**
 
-    Applies ``constraints`` when provided (never inventing missing metadata),
-    and deducts ``fee_rate`` from the output asset.
+    Tracks exact executed input vs unspent residual input on both sides,
+    applies explicit precision modes when provided, and deducts ``fee_rate``
+    from the output asset.
     """
     if not isinstance(input_amount, Decimal):
         input_amount = Decimal(str(input_amount))
@@ -167,41 +279,81 @@ def convert_using_order_book(
         )
     base_asset, quote_asset = order_book.symbol.upper().split("/", 1)
     asset = input_asset.strip().upper()
+    requested_input = input_amount
+
+    has_amount_precision = (
+        constraints is not None and constraints.amount_precision is not None
+    )
 
     if asset == base_asset:
         direction: ConversionDirection = "sell_base"
         output_asset = quote_asset
-        effective_input = input_amount
-        if constraints is not None and constraints.amount_precision is not None:
-            effective_input = _round_down_precision(input_amount, constraints.amount_precision)
-            if effective_input <= Decimal("0"):
+        executed_input = requested_input
+
+        if has_amount_precision and constraints is not None:
+            executed_input = _round_down_amount(
+                requested_input,
+                constraints.amount_precision,  # type: ignore[arg-type]
+                constraints.amount_precision_mode,
+            )
+            if executed_input <= Decimal("0"):
                 raise ConversionError(
                     "PRECISION_ROUNDED_ZERO",
-                    f"Input amount {input_amount} {base_asset} rounds down to 0 "
-                    f"at precision {constraints.amount_precision}.",
+                    f"Input amount {requested_input} {base_asset} rounds down to 0 "
+                    f"with {constraints.amount_precision_mode}={constraints.amount_precision}.",
                 )
-        gross_output, base_consumed, levels_consumed = _walk_bids_sell_base(
-            order_book.bids, effective_input
+
+        residual_input = requested_input - executed_input
+        gross_output_raw, base_consumed, levels_consumed = _walk_bids_sell_base(
+            order_book.bids, executed_input
         )
+        gross_output = gross_output_raw
         quote_consumed = gross_output
         effective_price = gross_output / base_consumed
+        requested_notional = requested_input * effective_price
+        executed_notional = quote_consumed
     elif asset == quote_asset:
         direction = "buy_base"
         output_asset = base_asset
-        effective_input = input_amount
-        gross_output, quote_consumed, levels_consumed = _walk_asks_buy_base(
-            order_book.asks, effective_input
+        requested_notional = requested_input
+
+        raw_base_output, raw_quote_consumed, levels_consumed = _walk_asks_buy_base(
+            order_book.asks, requested_input
         )
-        if constraints is not None and constraints.amount_precision is not None:
-            rounded_base = _round_down_precision(gross_output, constraints.amount_precision)
+        gross_output_raw = raw_base_output
+        gross_output = raw_base_output
+        executed_input = raw_quote_consumed
+
+        if has_amount_precision and constraints is not None:
+            rounded_base = _round_down_amount(
+                raw_base_output,
+                constraints.amount_precision,  # type: ignore[arg-type]
+                constraints.amount_precision_mode,
+            )
             if rounded_base <= Decimal("0"):
                 raise ConversionError(
                     "PRECISION_ROUNDED_ZERO",
-                    f"Output amount {gross_output} {base_asset} rounds down to 0 "
-                    f"at precision {constraints.amount_precision}.",
+                    f"Output amount {raw_base_output} {base_asset} rounds down to 0 "
+                    f"with {constraints.amount_precision_mode}={constraints.amount_precision}.",
                 )
+            # Re-walk asks for the exact rounded base quantity so leftover quote
+            # is accounted for as residual input instead of silently discarded.
+            exact_quote_cost, levels_consumed = _walk_asks_for_exact_base(
+                order_book.asks, rounded_base
+            )
             gross_output = rounded_base
+            executed_input = exact_quote_cost
+
+        residual_input = requested_input - executed_input
+        if residual_input < Decimal("0"):
+            # Guard against extreme decimal division edge cases.
+            raise ConversionError(
+                "INSUFFICIENT_LIQUIDITY",
+                f"Rounded execution cost {executed_input} exceeds requested input {requested_input}.",
+            )
         base_consumed = gross_output
+        quote_consumed = executed_input
+        executed_notional = quote_consumed
         effective_price = quote_consumed / base_consumed
     else:
         raise ConversionError(
@@ -210,9 +362,12 @@ def convert_using_order_book(
         )
 
     # Enforce exchange market constraints only when metadata is explicitly supplied.
-    constraints_status: ConstraintCheckStatus = "unavailable"
-    if constraints is not None and constraints.has_any_constraint:
-        constraints_status = "passed"
+    if constraints is not None and constraints.has_complete_constraints:
+        constraints_status: ConstraintCheckStatus = "passed"
+    else:
+        constraints_status = "unavailable"
+
+    if constraints is not None:
         if constraints.min_amount is not None and base_consumed < constraints.min_amount:
             raise ConversionError(
                 "MIN_AMOUNT_VIOLATION",
@@ -233,7 +388,13 @@ def convert_using_order_book(
         direction=direction,
         input_asset=asset,
         output_asset=output_asset,
-        input_amount=effective_input,
+        input_amount=executed_input,
+        requested_input_amount=requested_input,
+        executed_input_amount=executed_input,
+        residual_input_amount=residual_input,
+        requested_notional=requested_notional,
+        executed_notional=executed_notional,
+        gross_output_before_rounding=gross_output_raw,
         gross_output_amount=gross_output,
         fee_rate=fee_rate,
         fee_amount=fee_amount,
@@ -294,8 +455,10 @@ class TriangularArbitrageEngine:
                 start_asset=cycle.start_asset,
                 initial_investment=initial_investment,
                 detection_timestamp=detection_ts,
+                is_mathematically_profitable=False,
                 is_profitable=False,
                 constraints_status="unavailable",
+                execution_eligibility="rejected",
                 rejection_reasons=("INVALID_INVESTMENT: Initial investment must be > 0.",),
             )
 
@@ -309,12 +472,13 @@ class TriangularArbitrageEngine:
                 start_asset=cycle.start_asset,
                 initial_investment=initial_investment,
                 detection_timestamp=detection_ts,
+                is_mathematically_profitable=False,
                 is_profitable=False,
                 constraints_status="unavailable",
+                execution_eligibility="rejected",
                 rejection_reasons=(f"MISSING_FEE_CONFIG: {exc}",),
             )
 
-        # Normalize symbol lookup map.
         normalized_books: dict[str, OrderBookSnapshot] = {
             sym.strip().upper(): book for sym, book in order_books.items()
         }
@@ -354,8 +518,10 @@ class TriangularArbitrageEngine:
                 initial_investment=initial_investment,
                 market_data_timestamps=timestamps,
                 detection_timestamp=detection_ts,
+                is_mathematically_profitable=False,
                 is_profitable=False,
                 constraints_status="unavailable",
+                execution_eligibility="rejected",
                 rejection_reasons=tuple(rejection_reasons),
             )
 
@@ -370,33 +536,42 @@ class TriangularArbitrageEngine:
                 initial_investment=initial_investment,
                 market_data_timestamps=timestamps,
                 detection_timestamp=detection_ts,
+                is_mathematically_profitable=False,
                 is_profitable=False,
                 constraints_status="unavailable",
+                execution_eligibility="rejected",
                 rejection_reasons=(
                     f"TIMESTAMP_INCONSISTENCY: Order book timestamp spread {skew_seconds:.2f}s "
                     f"exceeds max allowed {self._max_timestamp_skew_seconds:.2f}s.",
                 ),
             )
 
-        # 3. Execute the 3 fee-adjusted conversion legs.
-        current_amount = initial_investment
+        # 3. Execute the 3 fee-adjusted conversion legs while tracking asset balances & residuals.
+        balances: dict[str, Decimal] = {cycle.start_asset: initial_investment}
         leg_results: list[ConversionLegResult] = []
         leg_statuses: list[ConstraintCheckStatus] = []
 
         for leg, book in zip(cycle.legs, cycle_books):
             constraints = normalized_constraints.get(leg.symbol)
+            available_input = balances.get(leg.input_asset, Decimal("0"))
             try:
                 result = convert_using_order_book(
                     book,
                     input_asset=leg.input_asset,
-                    input_amount=current_amount,
+                    input_amount=available_input,
                     fee_rate=taker_fee,
                     constraints=constraints,
                 )
             except ConversionError as exc:
                 status: ConstraintCheckStatus = (
                     "failed"
-                    if exc.code in ("MIN_AMOUNT_VIOLATION", "MIN_COST_VIOLATION", "PRECISION_ROUNDED_ZERO")
+                    if exc.code
+                    in (
+                        "MIN_AMOUNT_VIOLATION",
+                        "MIN_COST_VIOLATION",
+                        "PRECISION_ROUNDED_ZERO",
+                        "UNSUPPORTED_PRECISION_MODE",
+                    )
                     else "unavailable"
                 )
                 return TriangularOpportunity(
@@ -408,42 +583,87 @@ class TriangularArbitrageEngine:
                     legs=tuple(leg_results),
                     market_data_timestamps=timestamps,
                     detection_timestamp=detection_ts,
+                    is_mathematically_profitable=False,
                     is_profitable=False,
                     constraints_status=status,
+                    execution_eligibility="rejected",
                     rejection_reasons=(f"{exc.code} ({leg.symbol}): {exc.message}",),
                 )
 
+            # Carry unspent residual in balances[leg.input_asset]; credit net output.
+            balances[leg.input_asset] = available_input - result.executed_input_amount
+            balances[leg.output_asset] = (
+                balances.get(leg.output_asset, Decimal("0")) + result.net_output_amount
+            )
+
             leg_results.append(result)
             leg_statuses.append(result.constraints_status)
-            current_amount = result.net_output_amount
 
-        final_balance = current_amount
+        final_start_asset_balance = balances.get(cycle.start_asset, Decimal("0"))
 
-        # 4. Run zero-fee reference simulation to measure gross profit and fee drag in start_asset.
+        # Record all non-zero residual balances across the legs.
+        residual_balances: list[ResidualBalance] = []
+        for leg_res in leg_results:
+            if leg_res.residual_input_amount > Decimal("0"):
+                residual_balances.append(
+                    ResidualBalance(
+                        asset=leg_res.input_asset,
+                        amount=leg_res.residual_input_amount,
+                    )
+                )
+
+        # Compute conservative total portfolio value in start_asset.
+        total_portfolio_value = final_start_asset_balance
+        unvalued_residuals: list[ResidualBalance] = []
+        for asset, amount in sorted(balances.items()):
+            if asset == cycle.start_asset or amount <= Decimal("0"):
+                continue
+            valuation = _estimate_asset_value_in_start_asset(
+                asset, amount, cycle.start_asset, normalized_books
+            )
+            if valuation is None:
+                unvalued_residuals.append(ResidualBalance(asset=asset, amount=amount))
+            else:
+                total_portfolio_value += valuation
+
+        # 4. Zero-fee reference simulation to measure gross profit and fee drag in start_asset.
         gross_profit: Decimal | None = None
         total_fees: Decimal | None = None
         try:
-            gross_current = initial_investment
+            gross_balances: dict[str, Decimal] = {cycle.start_asset: initial_investment}
             for leg, book in zip(cycle.legs, cycle_books):
                 constraints = normalized_constraints.get(leg.symbol)
+                gross_input = gross_balances.get(leg.input_asset, Decimal("0"))
                 gross_leg = convert_using_order_book(
                     book,
                     input_asset=leg.input_asset,
-                    input_amount=gross_current,
+                    input_amount=gross_input,
                     fee_rate=Decimal("0"),
                     constraints=constraints,
                 )
-                gross_current = gross_leg.net_output_amount
-            gross_final_balance = gross_current
-            gross_profit = gross_final_balance - initial_investment
-            total_fees = gross_final_balance - final_balance
+                gross_balances[leg.input_asset] = gross_input - gross_leg.executed_input_amount
+                gross_balances[leg.output_asset] = (
+                    gross_balances.get(leg.output_asset, Decimal("0"))
+                    + gross_leg.net_output_amount
+                )
+
+            gross_total_value = gross_balances.get(cycle.start_asset, Decimal("0"))
+            for asset, amount in sorted(gross_balances.items()):
+                if asset == cycle.start_asset or amount <= Decimal("0"):
+                    continue
+                val = _estimate_asset_value_in_start_asset(
+                    asset, amount, cycle.start_asset, normalized_books
+                )
+                if val is not None:
+                    gross_total_value += val
+
+            gross_profit = gross_total_value - initial_investment
+            total_fees = gross_total_value - total_portfolio_value
         except ConversionError:
-            # Zero-fee amounts are slightly larger than fee-adjusted amounts; if the book
-            # fits the fee-adjusted path right at the edge, do not crash the scan.
             gross_profit = None
             total_fees = None
 
-        net_profit = final_balance - initial_investment
+        net_profit = total_portfolio_value - initial_investment
         net_return_percent = (net_profit / initial_investment) * Decimal("100")
 
         if all(s == "passed" for s in leg_statuses):
@@ -453,11 +673,24 @@ class TriangularArbitrageEngine:
         else:
             overall_constraints_status = "unavailable"
 
-        is_profitable = net_profit > Decimal("0") and net_return_percent >= self._min_profit_percent
-        if not is_profitable:
+        is_mathematically_profitable = (
+            net_profit > Decimal("0") and net_return_percent >= self._min_profit_percent
+        )
+        if not is_mathematically_profitable:
             rejection_reasons.append(
                 f"BELOW_MIN_PROFIT: Net return {net_return_percent:.4f}% is below "
                 f"minimum threshold {self._min_profit_percent:.4f}%."
+            )
+
+        if not is_mathematically_profitable or overall_constraints_status == "failed":
+            execution_eligibility: ExecutionEligibility = "rejected"
+        elif overall_constraints_status == "passed":
+            execution_eligibility = "eligible"
+        else:
+            execution_eligibility = "unverified"
+            rejection_reasons.append(
+                "CONSTRAINTS_UNAVAILABLE: Mathematical profit detected, but required "
+                "exchange market constraints are missing or incomplete."
             )
 
         opportunity = TriangularOpportunity(
@@ -466,7 +699,10 @@ class TriangularArbitrageEngine:
             path=cycle.path,
             start_asset=cycle.start_asset,
             initial_investment=initial_investment,
-            final_balance=final_balance,
+            final_balance=final_start_asset_balance,
+            total_portfolio_value=total_portfolio_value,
+            residual_balances=tuple(residual_balances),
+            unvalued_residuals=tuple(unvalued_residuals),
             gross_profit=gross_profit,
             total_fees=total_fees,
             net_profit=net_profit,
@@ -474,8 +710,10 @@ class TriangularArbitrageEngine:
             legs=tuple(leg_results),
             market_data_timestamps=timestamps,
             detection_timestamp=detection_ts,
-            is_profitable=is_profitable,
+            is_mathematically_profitable=is_mathematically_profitable,
+            is_profitable=is_mathematically_profitable,
             constraints_status=overall_constraints_status,
+            execution_eligibility=execution_eligibility,
             rejection_reasons=tuple(rejection_reasons),
         )
 
@@ -485,9 +723,11 @@ class TriangularArbitrageEngine:
                 "event": "triangular_cycle_evaluated",
                 "exchange": opportunity.exchange,
                 "path": opportunity.path,
-                "is_profitable": opportunity.is_profitable,
-                "net_return_percent": str(opportunity.net_return_percent),
+                "is_mathematically_profitable": opportunity.is_mathematically_profitable,
                 "constraints_status": opportunity.constraints_status,
+                "execution_eligibility": opportunity.execution_eligibility,
+                "net_return_percent": str(opportunity.net_return_percent),
+                "residual_count": len(opportunity.residual_balances),
             },
         )
         return opportunity
@@ -526,7 +766,8 @@ class TriangularArbitrageEngine:
         ]
         opportunities.sort(
             key=lambda opp: (
-                opp.is_profitable,
+                opp.execution_eligibility == "eligible",
+                opp.is_mathematically_profitable,
                 opp.net_return_percent if opp.net_return_percent is not None else Decimal("-999999"),
             ),
             reverse=True,
@@ -562,7 +803,8 @@ class TriangularArbitrageEngine:
             )
         all_opportunities.sort(
             key=lambda opp: (
-                opp.is_profitable,
+                opp.execution_eligibility == "eligible",
+                opp.is_mathematically_profitable,
                 opp.net_return_percent if opp.net_return_percent is not None else Decimal("-999999"),
             ),
             reverse=True,

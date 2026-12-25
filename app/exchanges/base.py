@@ -101,6 +101,14 @@ class ExchangeAdapter(ABC):
     def close(self) -> None:
         """Release any underlying client resources."""
 
+    def get_supported_symbols(self, *, load_if_needed: bool = False) -> tuple[str, ...] | None:
+        """Return known supported spot symbols for this exchange, or None if unavailable.
+
+        Implementations should avoid making extra API requests unless
+        ``load_if_needed=True`` is explicitly requested.
+        """
+        return None
+
 
 class CCXTPublicExchangeAdapter(ExchangeAdapter):
     """Base CCXT adapter restricted strictly to public market data."""
@@ -263,6 +271,40 @@ class CCXTPublicExchangeAdapter(ExchangeAdapter):
             except Exception:
                 # Never crash on cleanup failure.
                 pass
+
+    def get_supported_symbols(self, *, load_if_needed: bool = False) -> tuple[str, ...] | None:
+        """Return cached spot market symbols, optionally calling load_markets() once.
+
+        Avoids extra network calls when ``load_if_needed=False`` and no markets
+        are cached on the underlying CCXT client.
+        """
+        markets = getattr(self._client, "markets", None)
+        if not isinstance(markets, dict) or not markets:
+            if not load_if_needed:
+                return None
+            load_fn = getattr(self._client, "load_markets", None)
+            if not callable(load_fn):
+                return None
+            try:
+                loaded = load_fn()
+            except Exception:
+                return None
+            markets = loaded if isinstance(loaded, dict) else getattr(self._client, "markets", None)
+            if not isinstance(markets, dict) or not markets:
+                return None
+
+        spot_symbols: list[str] = []
+        for sym, meta in markets.items():
+            if not isinstance(sym, str) or "/" not in sym:
+                continue
+            if isinstance(meta, dict):
+                if meta.get("active") is False:
+                    continue
+                if meta.get("spot") is False:
+                    continue
+            spot_symbols.append(sym.strip().upper())
+
+        return tuple(sorted(set(spot_symbols))) if spot_symbols else None
 
 
 class BinanceAdapter(CCXTPublicExchangeAdapter):
