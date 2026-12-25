@@ -336,7 +336,15 @@ class PaperTradingEngine:
         if assessment is None:
             raise InvalidExecutionRequestError(
                 "execute requires a single approved opportunity decision "
-                "(RiskAssessment, EvaluatedOpportunity, or PortfolioCandidateResult)."
+                "(EvaluatedOpportunity or PortfolioCandidateResult)."
+            )
+
+        opportunity = _extract_opportunity(request.risk_decision)
+        if opportunity is None:
+            raise InvalidExecutionRequestError(
+                "execute requires a concrete approved opportunity "
+                "(EvaluatedOpportunity or PortfolioCandidateResult); "
+                "a generic RiskAssessment alone cannot authorize execution orders."
             )
 
         exec_ts = (
@@ -356,32 +364,76 @@ class PaperTradingEngine:
                 "order_books must be provided to execute() or configured on PaperTradingEngine."
             )
 
-        target_orders = (
-            tuple(orders) if orders is not None else self.build_orders(request)
-        )
-        if not target_orders:
+        expected_orders = self.build_orders(request)
+        if not expected_orders:
             raise InvalidExecutionRequestError("At least one order is required to execute.")
 
-        seen_order_ids: set[str] = set()
-        for order in target_orders:
-            if not isinstance(order, PaperOrder):
+        if orders is None:
+            target_orders = expected_orders
+        else:
+            supplied_orders = tuple(orders)
+            if len(supplied_orders) != len(expected_orders):
                 raise InvalidExecutionRequestError(
-                    f"Expected PaperOrder, got {type(order).__name__}."
+                    f"ORDER_BINDING_MISMATCH: expected {len(expected_orders)} order(s) "
+                    f"for approved opportunity '{request.opportunity_id}', "
+                    f"got {len(supplied_orders)}."
                 )
-            if order.order_id in seen_order_ids:
-                raise InvalidExecutionRequestError(
-                    f"Duplicate order_id '{order.order_id}' in execution request."
-                )
-            if order.opportunity_id != request.opportunity_id:
-                raise InvalidExecutionRequestError(
-                    f"Order '{order.order_id}' opportunity_id '{order.opportunity_id}' "
-                    f"does not match request.opportunity_id '{request.opportunity_id}'."
-                )
-            if order.created_at < request.requested_at:
-                raise InvalidExecutionRequestError(
-                    f"Order '{order.order_id}' created_at cannot precede request.requested_at."
-                )
-            seen_order_ids.add(order.order_id)
+
+            seen_order_ids: set[str] = set()
+            validated_orders: list[PaperOrder] = []
+            for idx, (supplied, expected) in enumerate(
+                zip(supplied_orders, expected_orders), start=1
+            ):
+                if not isinstance(supplied, PaperOrder):
+                    raise InvalidExecutionRequestError(
+                        f"Expected PaperOrder at leg {idx}, got {type(supplied).__name__}."
+                    )
+                if supplied.order_id in seen_order_ids:
+                    raise InvalidExecutionRequestError(
+                        f"Duplicate order_id '{supplied.order_id}' in execution request."
+                    )
+                if supplied.opportunity_id != expected.opportunity_id:
+                    raise InvalidExecutionRequestError(
+                        f"ORDER_BINDING_MISMATCH at leg {idx}: opportunity_id "
+                        f"'{supplied.opportunity_id}' != '{expected.opportunity_id}'."
+                    )
+                if supplied.exchange_id != expected.exchange_id:
+                    raise InvalidExecutionRequestError(
+                        f"ORDER_BINDING_MISMATCH at leg {idx}: exchange_id "
+                        f"'{supplied.exchange_id}' != '{expected.exchange_id}'."
+                    )
+                if supplied.symbol != expected.symbol:
+                    raise InvalidExecutionRequestError(
+                        f"ORDER_BINDING_MISMATCH at leg {idx}: symbol "
+                        f"'{supplied.symbol}' != '{expected.symbol}'."
+                    )
+                if supplied.side != expected.side:
+                    raise InvalidExecutionRequestError(
+                        f"ORDER_BINDING_MISMATCH at leg {idx}: side "
+                        f"'{supplied.side}' != '{expected.side}'."
+                    )
+                if supplied.order_type != expected.order_type:
+                    raise InvalidExecutionRequestError(
+                        f"ORDER_BINDING_MISMATCH at leg {idx}: order_type "
+                        f"'{supplied.order_type}' != '{expected.order_type}'."
+                    )
+                if supplied.requested_quantity != expected.requested_quantity:
+                    raise InvalidExecutionRequestError(
+                        f"ORDER_BINDING_MISMATCH at leg {idx}: requested_quantity "
+                        f"({supplied.requested_quantity}) != ({expected.requested_quantity})."
+                    )
+                if supplied.status != "pending":
+                    raise InvalidExecutionRequestError(
+                        f"ORDER_BINDING_MISMATCH at leg {idx}: supplied order "
+                        f"'{supplied.order_id}' must be 'pending', got '{supplied.status}'."
+                    )
+                if supplied.created_at < request.requested_at:
+                    raise InvalidExecutionRequestError(
+                        f"Order '{supplied.order_id}' created_at cannot precede request.requested_at."
+                    )
+                seen_order_ids.add(supplied.order_id)
+                validated_orders.append(supplied)
+            target_orders = tuple(validated_orders)
 
         validator = MarketDataValidator(
             max_age_seconds=self._config.max_order_book_age_seconds

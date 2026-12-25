@@ -299,3 +299,288 @@ class TestPaperTradingEngineExecution:
         engine = PaperTradingEngine(_enabled_config(), _approved_assessment())
         with pytest.raises(ExecutionValidationError):
             engine.summarize("not-a-sequence")  # type: ignore[arg-type]
+
+
+class TestOrderOpportunityBinding:
+    """Milestone 6.1.1 regression tests binding paper orders to approved opportunities."""
+
+    def _cross_setup(self) -> tuple[PaperTradingEngine, PaperExecutionRequest, tuple, list[OrderBookSnapshot]]:
+        opp = _cross()
+        evaluated = evaluate_opportunity(opp, RiskEngine(_policy()), _context(), now=_now())
+        books = [_book("binance"), _book("kraken")]
+        schedule = FeeSchedule(
+            exchange_taker_fees={"binance": Decimal("0.001"), "kraken": Decimal("0.002")}
+        )
+        engine = PaperTradingEngine(
+            _enabled_config(),
+            evaluated,
+            market_snapshot=books,
+            fee_schedule=schedule,
+        )
+        req = PaperExecutionRequest(
+            opportunity_id="bind-x-1",
+            risk_decision=evaluated,
+            requested_at=_now(),
+        )
+        canonical = engine.build_orders(req)
+        return engine, req, canonical, books
+
+    def test_valid_cross_exchange_with_custom_order_ids(self) -> None:
+        engine, req, canonical, _books = self._cross_setup()
+        custom = (
+            canonical[0].model_copy(update={"order_id": "custom-buy-1"}),
+            canonical[1].model_copy(update={"order_id": "custom-sell-1"}),
+        )
+        execution = engine.execute(req, orders=custom, executed_at=_now())
+        assert execution.status == "completed"
+        assert [o.order_id for o in execution.orders] == ["custom-buy-1", "custom-sell-1"]
+
+    def test_rejects_btc_opportunity_with_eth_orders(self) -> None:
+        engine, req, canonical, _books = self._cross_setup()
+        tampered = (
+            canonical[0].model_copy(update={"symbol": "ETH/USDT"}),
+            canonical[1].model_copy(update={"symbol": "ETH/USDT"}),
+        )
+        with pytest.raises(InvalidExecutionRequestError, match="ORDER_BINDING_MISMATCH"):
+            engine.execute(req, orders=tampered, executed_at=_now())
+
+    def test_rejects_wrong_exchange_symbol_side_and_quantity(self) -> None:
+        engine, req, canonical, _books = self._cross_setup()
+
+        with pytest.raises(InvalidExecutionRequestError, match="exchange_id"):
+            engine.execute(
+                req,
+                orders=(canonical[0].model_copy(update={"exchange_id": "coinbase"}), canonical[1]),
+                executed_at=_now(),
+            )
+        with pytest.raises(InvalidExecutionRequestError, match="symbol"):
+            engine.execute(
+                req,
+                orders=(canonical[0].model_copy(update={"symbol": "SOL/USDT"}), canonical[1]),
+                executed_at=_now(),
+            )
+        with pytest.raises(InvalidExecutionRequestError, match="side"):
+            engine.execute(
+                req,
+                orders=(canonical[0].model_copy(update={"side": "sell"}), canonical[1]),
+                executed_at=_now(),
+            )
+        with pytest.raises(InvalidExecutionRequestError, match="requested_quantity"):
+            engine.execute(
+                req,
+                orders=(canonical[0].model_copy(update={"requested_quantity": Decimal("0.02")}), canonical[1]),
+                executed_at=_now(),
+            )
+
+    def test_rejects_missing_extra_and_duplicate_legs(self) -> None:
+        engine, req, canonical, _books = self._cross_setup()
+
+        # Missing leg
+        with pytest.raises(InvalidExecutionRequestError, match="ORDER_BINDING_MISMATCH"):
+            engine.execute(req, orders=(canonical[0],), executed_at=_now())
+
+        # Extra leg
+        with pytest.raises(InvalidExecutionRequestError, match="ORDER_BINDING_MISMATCH"):
+            extra = canonical[0].model_copy(update={"order_id": "extra-leg"})
+            engine.execute(req, orders=(canonical[0], canonical[1], extra), executed_at=_now())
+
+        # Duplicate leg
+        with pytest.raises(InvalidExecutionRequestError, match="Duplicate order_id"):
+            engine.execute(req, orders=(canonical[0], canonical[0]), executed_at=_now())
+
+    def test_rejects_generic_risk_assessment_with_arbitrary_orders(self) -> None:
+        assessment = _approved_assessment()
+        books = [_book("binance"), _book("kraken")]
+        schedule = FeeSchedule(
+            exchange_taker_fees={"binance": Decimal("0.001"), "kraken": Decimal("0.002")}
+        )
+        engine = PaperTradingEngine(
+            _enabled_config(),
+            assessment,
+            market_snapshot=books,
+            fee_schedule=schedule,
+        )
+        req = PaperExecutionRequest(
+            opportunity_id="generic-1",
+            risk_decision=assessment,
+            requested_at=_now(),
+        )
+        from app.trading.models import PaperOrder
+
+        arbitrary_order = PaperOrder(
+            order_id="arb-1",
+            opportunity_id="generic-1",
+            exchange_id="binance",
+            symbol="BTC/USDT",
+            side="buy",
+            order_type="market",
+            requested_quantity=Decimal("0.01"),
+            status="pending",
+            created_at=_now(),
+            updated_at=_now(),
+        )
+        with pytest.raises(InvalidExecutionRequestError, match="concrete approved opportunity"):
+            engine.execute(req, orders=(arbitrary_order,), executed_at=_now())
+
+    def test_valid_triangular_execution_and_leg_mismatch_rejection(self) -> None:
+        from app.strategies.opportunity import ConversionLegResult
+
+        ts = _now()
+        legs = (
+            ConversionLegResult(
+                symbol="BTC/USDT",
+                direction="buy_base",
+                input_asset="USDT",
+                output_asset="BTC",
+                input_amount=Decimal("600"),
+                requested_input_amount=Decimal("600"),
+                executed_input_amount=Decimal("600"),
+                residual_input_amount=Decimal("0"),
+                requested_notional=Decimal("600"),
+                executed_notional=Decimal("600"),
+                gross_output_before_rounding=Decimal("0.01"),
+                gross_output_amount=Decimal("0.01"),
+                fee_rate=Decimal("0.001"),
+                fee_amount=Decimal("0.00001"),
+                fee_asset="BTC",
+                net_output_amount=Decimal("0.00999"),
+                effective_price=Decimal("60000"),
+                levels_consumed=1,
+                base_liquidity_consumed=Decimal("0.01"),
+                quote_liquidity_consumed=Decimal("600"),
+                order_book_timestamp=ts,
+                constraints_status="passed",
+            ),
+            ConversionLegResult(
+                symbol="ETH/BTC",
+                direction="buy_base",
+                input_asset="BTC",
+                output_asset="ETH",
+                input_amount=Decimal("0.00999"),
+                requested_input_amount=Decimal("0.00999"),
+                executed_input_amount=Decimal("0.00999"),
+                residual_input_amount=Decimal("0"),
+                requested_notional=Decimal("0.00999"),
+                executed_notional=Decimal("0.00999"),
+                gross_output_before_rounding=Decimal("0.2"),
+                gross_output_amount=Decimal("0.2"),
+                fee_rate=Decimal("0.001"),
+                fee_amount=Decimal("0.0002"),
+                fee_asset="ETH",
+                net_output_amount=Decimal("0.1998"),
+                effective_price=Decimal("0.05"),
+                levels_consumed=1,
+                base_liquidity_consumed=Decimal("0.2"),
+                quote_liquidity_consumed=Decimal("0.00999"),
+                order_book_timestamp=ts,
+                constraints_status="passed",
+            ),
+            ConversionLegResult(
+                symbol="ETH/USDT",
+                direction="sell_base",
+                input_asset="ETH",
+                output_asset="USDT",
+                input_amount=Decimal("0.1998"),
+                requested_input_amount=Decimal("0.1998"),
+                executed_input_amount=Decimal("0.1998"),
+                residual_input_amount=Decimal("0"),
+                requested_notional=Decimal("612"),
+                executed_notional=Decimal("612"),
+                gross_output_before_rounding=Decimal("612.612"),
+                gross_output_amount=Decimal("612.612"),
+                fee_rate=Decimal("0.001"),
+                fee_amount=Decimal("0.612"),
+                fee_asset="USDT",
+                net_output_amount=Decimal("612"),
+                effective_price=Decimal("3066"),
+                levels_consumed=1,
+                base_liquidity_consumed=Decimal("0.1998"),
+                quote_liquidity_consumed=Decimal("612"),
+                order_book_timestamp=ts,
+                constraints_status="passed",
+            ),
+        )
+        tri = _tri(legs=legs)
+        evaluated = evaluate_opportunity(tri, RiskEngine(_policy()), _context(), now=ts)
+        books = [
+            OrderBookSnapshot(
+                exchange="binance",
+                symbol="BTC/USDT",
+                bids=(OrderBookLevel(price=Decimal("59900"), quantity=Decimal("1")),),
+                asks=(OrderBookLevel(price=Decimal("60000"), quantity=Decimal("1")),),
+                timestamp=ts,
+            ),
+            OrderBookSnapshot(
+                exchange="binance",
+                symbol="ETH/BTC",
+                bids=(OrderBookLevel(price=Decimal("0.049"), quantity=Decimal("5")),),
+                asks=(OrderBookLevel(price=Decimal("0.05"), quantity=Decimal("5")),),
+                timestamp=ts,
+            ),
+            OrderBookSnapshot(
+                exchange="binance",
+                symbol="ETH/USDT",
+                bids=(OrderBookLevel(price=Decimal("3066"), quantity=Decimal("5")),),
+                asks=(OrderBookLevel(price=Decimal("3070"), quantity=Decimal("5")),),
+                timestamp=ts,
+            ),
+        ]
+        schedule = FeeSchedule(exchange_taker_fees={"binance": Decimal("0.001")})
+        engine = PaperTradingEngine(
+            _enabled_config(),
+            evaluated,
+            market_snapshot=books,
+            fee_schedule=schedule,
+        )
+        req = PaperExecutionRequest(
+            opportunity_id="tri-bind-1",
+            risk_decision=evaluated,
+            requested_at=ts,
+        )
+        execution = engine.execute(req, executed_at=ts)
+        assert execution.status == "completed"
+        assert len(execution.orders) == 3
+
+        canonical = engine.build_orders(req)
+        bad_orders = (
+            canonical[0],
+            canonical[1].model_copy(update={"requested_quantity": Decimal("0.5")}),
+            canonical[2],
+        )
+        with pytest.raises(InvalidExecutionRequestError, match="ORDER_BINDING_MISMATCH"):
+            engine.execute(req, orders=bad_orders, executed_at=ts)
+
+    def test_rejects_rejected_individual_and_portfolio_decisions_at_execute(self) -> None:
+        engine, _req, _canonical, books = self._cross_setup()
+
+        rejected_eval = evaluate_opportunity(
+            _cross(quote_amount_spent=Decimal("1500")),
+            RiskEngine(_policy()),
+            _context(),
+            now=_now(),
+        )
+        assert rejected_eval.risk_assessment.approved is False
+        with pytest.raises(RiskApprovalRequiredError):
+            engine.execute(
+                PaperExecutionRequest(
+                    opportunity_id="rej-ind",
+                    risk_decision=rejected_eval,
+                    requested_at=_now(),
+                ),
+                order_books=books,
+            )
+
+        portfolio_engine = PortfolioRiskEngine(RiskEngine(_policy()), _context())
+        res = portfolio_engine.evaluate_portfolio([_cross(), _cross()], now=_now())
+        rejected_cand = res.evaluated_opportunities[1]
+        assert rejected_cand.risk_assessment.approved is True
+        assert rejected_cand.portfolio_approved is False
+        with pytest.raises(RiskApprovalRequiredError, match="PORTFOLIO_EXPOSURE_LIMIT_EXCEEDED"):
+            engine.execute(
+                PaperExecutionRequest(
+                    opportunity_id="rej-port",
+                    risk_decision=rejected_cand,
+                    requested_at=_now(),
+                ),
+                order_books=books,
+            )
