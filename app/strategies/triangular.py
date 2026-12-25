@@ -448,6 +448,7 @@ def _value_residual_in_start_asset(
     exchange: str,
     order_books: Mapping[str, OrderBookSnapshot],
     validator: MarketDataValidator,
+    fee_rate: Decimal = Decimal("0"),
     ledger: _LiquidityLedger | None = None,
     reference_timestamps: Sequence[datetime] = (),
     max_timestamp_skew_seconds: float = 5.0,
@@ -456,14 +457,22 @@ def _value_residual_in_start_asset(
     """Conservatively value a residual asset in ``start_asset`` using remaining depth.
 
     Rules:
-    - Direct ``ASSET/START``: consume remaining **bids** (descending).
-    - Inverse ``START/ASSET``: consume remaining **asks** (ascending).
+    - Direct ``ASSET/START``: consume remaining **bids** (descending), then deduct
+      ``fee_rate`` from the gross ``START`` received.
+    - Inverse ``START/ASSET``: consume remaining **asks** (ascending), then deduct
+      ``fee_rate`` from the gross ``START`` received.
+    - Validates ``fee_rate`` is finite and in ``[0, 1)``.
     - Validates exact symbol identity, exchange identity, staleness,
       empty/invalid books, and timestamp skew.
     - Rejects valuation if remaining depth cannot satisfy the full residual.
 
-    Returns ``(valued_amount_or_none, failure_reason_or_none)``.
+    Returns ``(net_valued_amount_or_none, failure_reason_or_none)``.
     """
+    if not isinstance(fee_rate, Decimal):
+        raise ValueError(f"fee_rate must be a Decimal, got {type(fee_rate).__name__}.")
+    # Eagerly validate fee_rate before any early return or ledger mutation.
+    apply_output_fee(Decimal("0"), fee_rate)
+
     if amount <= Decimal("0"):
         return Decimal("0"), None
     if asset == start_asset:
@@ -489,12 +498,13 @@ def _value_residual_in_start_asset(
         else:
             bid_levels = ledger.get_bids(direct_symbol, direct) if ledger else direct.bids
             try:
-                quote_received, _base_used, _levels, remaining_bids = _consume_bids_sell_base(
+                gross_start, _base_used, _levels, remaining_bids = _consume_bids_sell_base(
                     bid_levels, amount
                 )
+                net_start, _fee_amount = apply_output_fee(gross_start, fee_rate)
                 if ledger is not None:
                     ledger.set_bids(direct_symbol, remaining_bids)
-                return quote_received, None
+                return net_start, None
             except ConversionError as exc:
                 reasons.append(f"{exc.code} ({direct_symbol}): {exc.message}")
 
@@ -514,12 +524,13 @@ def _value_residual_in_start_asset(
         else:
             ask_levels = ledger.get_asks(inverse_symbol, inverse) if ledger else inverse.asks
             try:
-                base_received, _quote_used, _levels, remaining_asks = _consume_asks_buy_base(
+                gross_start, _quote_used, _levels, remaining_asks = _consume_asks_buy_base(
                     ask_levels, amount
                 )
+                net_start, _fee_amount = apply_output_fee(gross_start, fee_rate)
                 if ledger is not None:
                     ledger.set_asks(inverse_symbol, remaining_asks)
-                return base_received, None
+                return net_start, None
             except ConversionError as exc:
                 reasons.append(f"{exc.code} ({inverse_symbol}): {exc.message}")
 
@@ -935,6 +946,7 @@ class TriangularArbitrageEngine:
                 exchange=cycle.exchange,
                 order_books=normalized_books,
                 validator=self._validator,
+                fee_rate=taker_fee,
                 ledger=fee_ledger,
                 reference_timestamps=timestamps,
                 max_timestamp_skew_seconds=self._max_timestamp_skew_seconds,
@@ -994,6 +1006,7 @@ class TriangularArbitrageEngine:
                         exchange=cycle.exchange,
                         order_books=normalized_books,
                         validator=self._validator,
+                        fee_rate=Decimal("0"),
                         ledger=gross_ledger,
                         reference_timestamps=timestamps,
                         max_timestamp_skew_seconds=self._max_timestamp_skew_seconds,
