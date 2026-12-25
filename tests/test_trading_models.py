@@ -527,7 +527,7 @@ class TestPaperExecution:
             )
 
         # cancelled with pending order
-        with pytest.raises(ValidationError, match="pending orders"):
+        with pytest.raises(ValidationError, match="active orders"):
             PaperExecution(
                 execution_id="exec-c-3",
                 opportunity_id="opp-1",
@@ -586,6 +586,146 @@ class TestPaperExecution:
                 fills=(_fill(filled_at=t1),),
                 status="pending",
                 started_at=t0,
+            )
+
+    def test_terminal_executions_reject_active_orders(self) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=1)
+
+        # failed with pending order
+        with pytest.raises(ValidationError, match="active orders"):
+            PaperExecution(
+                execution_id="exec-fa-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="pending", created_at=t0, updated_at=t1),),
+                status="failed",
+                started_at=t0,
+                completed_at=t1,
+                failure_reasons=("TIMEOUT",),
+            )
+
+        # failed with partially_filled order
+        with pytest.raises(ValidationError, match="active orders"):
+            PaperExecution(
+                execution_id="exec-fa-2",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="partially_filled", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),),
+                fills=(_fill(filled_quantity=Decimal("0.004"), filled_at=t1),),
+                status="failed",
+                started_at=t0,
+                completed_at=t1,
+                failure_reasons=("PARTIAL_TIMEOUT",),
+            )
+
+        # cancelled with partially_filled order
+        with pytest.raises(ValidationError, match="active orders"):
+            PaperExecution(
+                execution_id="exec-ca-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="partially_filled", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),),
+                fills=(_fill(filled_quantity=Decimal("0.004"), filled_at=t1),),
+                status="cancelled",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+    def test_valid_terminal_executions_with_multiple_order_states(self) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=1)
+
+        # failed execution with one filled leg and one rejected leg
+        failed_multi = PaperExecution(
+            execution_id="exec-fm-1",
+            opportunity_id="opp-1",
+            risk_assessment=_approved_assessment(),
+            orders=(
+                _order(order_id="ord-1", status="filled", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),
+                _order(order_id="ord-2", status="rejected", exchange_id="kraken", side="sell", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),
+            ),
+            fills=(_fill(order_id="ord-1", filled_quantity=Decimal("0.01"), filled_at=t1),),
+            status="failed",
+            started_at=t0,
+            completed_at=t1,
+            failure_reasons=("  SELL_LEG_REJECTED  ",),
+        )
+        assert failed_multi.status == "failed"
+        assert failed_multi.failure_reasons == ("SELL_LEG_REJECTED",)
+
+        # cancelled execution with one filled leg and one cancelled leg
+        cancelled_multi = PaperExecution(
+            execution_id="exec-cm-1",
+            opportunity_id="opp-1",
+            risk_assessment=_approved_assessment(),
+            orders=(
+                _order(order_id="ord-1", status="filled", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),
+                _order(order_id="ord-2", status="cancelled", exchange_id="kraken", side="sell", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),
+            ),
+            fills=(_fill(order_id="ord-1", filled_quantity=Decimal("0.01"), filled_at=t1),),
+            status="cancelled",
+            started_at=t0,
+            completed_at=t1,
+        )
+        assert cancelled_multi.status == "cancelled"
+
+    def test_validates_order_timestamps_against_execution_timestamps(self) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=2)
+        t2 = t0 + timedelta(seconds=5)
+
+        # order created before execution started_at
+        with pytest.raises(ValidationError, match="cannot precede execution started_at"):
+            PaperExecution(
+                execution_id="exec-ot-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="pending", created_at=t0, updated_at=t1),),
+                status="pending",
+                started_at=t1,
+            )
+
+        # order created after execution completed_at
+        with pytest.raises(ValidationError, match="cannot follow execution completed_at"):
+            PaperExecution(
+                execution_id="exec-ot-2",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="rejected", created_at=t2 + timedelta(seconds=1), updated_at=t2 + timedelta(seconds=2)),),
+                status="failed",
+                started_at=t0,
+                completed_at=t2,
+                failure_reasons=("LATE_ORDER",),
+            )
+
+        # order updated after execution completed_at
+        with pytest.raises(ValidationError, match="cannot follow execution completed_at"):
+            PaperExecution(
+                execution_id="exec-ot-3",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="rejected", created_at=t0, updated_at=t2 + timedelta(seconds=1)),),
+                status="failed",
+                started_at=t0,
+                completed_at=t2,
+                failure_reasons=("LATE_UPDATE",),
+            )
+
+    @pytest.mark.parametrize("bad_reasons", [("",), ("   ",), ("VALID", "  \t  ")])
+    def test_rejects_empty_or_whitespace_failure_reasons(self, bad_reasons: tuple[str, ...]) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=1)
+        with pytest.raises(ValidationError, match="empty or whitespace-only"):
+            PaperExecution(
+                execution_id="exec-fr-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="rejected", created_at=t0, updated_at=t1),),
+                status="failed",
+                started_at=t0,
+                completed_at=t1,
+                failure_reasons=bad_reasons,
             )
 
 

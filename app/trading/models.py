@@ -232,9 +232,14 @@ class PaperExecution(BaseModel):
         - ``completed`` (terminal): requires ``completed_at``, at least one order,
           at least one fill, no failure reasons, and every order in ``filled`` status
           with exact aggregate filled quantity equal to ``requested_quantity``.
-        - ``failed`` (terminal): requires ``completed_at`` and at least one failure reason.
+        - ``failed`` (terminal): requires ``completed_at``, at least one non-empty
+          failure reason, and no active orders (``pending`` or ``partially_filled``).
+          Terminal orders (``rejected``, ``cancelled``, ``filled``) are permitted
+          subject to fill-quantity invariants.
         - ``cancelled`` (terminal): requires ``completed_at``, no failure reasons, and
-          no orders remaining in ``pending`` status.
+          no active orders (``pending`` or ``partially_filled``). Terminal orders
+          (``cancelled``, ``rejected``, ``filled``) are permitted subject to
+          fill-quantity invariants.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
@@ -270,6 +275,25 @@ class PaperExecution(BaseModel):
             return None
         return _normalize_utc_timestamp(value)
 
+    @field_validator("failure_reasons", mode="before")
+    @classmethod
+    def validate_failure_reasons(cls, value: object) -> tuple[str, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+            raise ValueError("failure_reasons must be a sequence of non-empty strings.")
+        normalized: list[str] = []
+        for idx, item in enumerate(value):
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"failure_reasons[{idx}] must be a string, got {type(item).__name__}."
+                )
+            cleaned = item.strip()
+            if not cleaned:
+                raise ValueError(
+                    f"failure_reasons[{idx}] cannot be empty or whitespace-only."
+                )
+            normalized.append(cleaned)
+        return tuple(normalized)
+
     @model_validator(mode="after")
     def validate_execution_consistency(self) -> "PaperExecution":
         if self.completed_at is not None and self.completed_at < self.started_at:
@@ -287,6 +311,22 @@ class PaperExecution(BaseModel):
                     f"Order '{order.order_id}' opportunity_id '{order.opportunity_id}' "
                     f"does not match execution opportunity_id '{self.opportunity_id}'."
                 )
+            if order.created_at < self.started_at:
+                raise ValueError(
+                    f"Order '{order.order_id}' created_at ({order.created_at.isoformat()}) "
+                    f"cannot precede execution started_at ({self.started_at.isoformat()})."
+                )
+            if self.completed_at is not None:
+                if order.created_at > self.completed_at:
+                    raise ValueError(
+                        f"Order '{order.order_id}' created_at ({order.created_at.isoformat()}) "
+                        f"cannot follow execution completed_at ({self.completed_at.isoformat()})."
+                    )
+                if order.updated_at > self.completed_at:
+                    raise ValueError(
+                        f"Order '{order.order_id}' updated_at ({order.updated_at.isoformat()}) "
+                        f"cannot follow execution completed_at ({self.completed_at.isoformat()})."
+                    )
             orders_by_id[order.order_id] = order
 
         filled_by_order: dict[str, Decimal] = {
@@ -407,17 +447,28 @@ class PaperExecution(BaseModel):
                 raise ValueError("failed execution must set completed_at.")
             if not self.failure_reasons:
                 raise ValueError("failed execution must include at least one failure reason.")
+            active_orders = [
+                order.order_id
+                for order in self.orders
+                if order.status in ("pending", "partially_filled")
+            ]
+            if active_orders:
+                raise ValueError(
+                    f"failed execution cannot contain active orders: {active_orders}."
+                )
         elif self.status == "cancelled":
             if self.completed_at is None:
                 raise ValueError("cancelled execution must set completed_at.")
             if self.failure_reasons:
                 raise ValueError("cancelled execution cannot contain failure_reasons.")
-            pending_orders = [
-                order.order_id for order in self.orders if order.status == "pending"
+            active_orders = [
+                order.order_id
+                for order in self.orders
+                if order.status in ("pending", "partially_filled")
             ]
-            if pending_orders:
+            if active_orders:
                 raise ValueError(
-                    f"cancelled execution cannot contain pending orders: {pending_orders}."
+                    f"cancelled execution cannot contain active orders: {active_orders}."
                 )
         elif self.status == "pending":
             if self.completed_at is not None:
