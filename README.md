@@ -197,10 +197,10 @@ pytest -m integration -v
 
 ---
 
-## Risk Policy & Pre-Trade Evaluator (Milestone 5.0)
+## Risk Policy & Pre-Trade Evaluator (Milestones 5.0–5.1)
 
-- **Modules:** `app/risk/policy.py` (`RiskPolicy`), `app/risk/models.py` (`RiskContext`, `RiskAssessment`), `app/risk/engine.py` (`RiskEngine`).
-- **Deterministic & stateless:** Evaluates `TriangularOpportunity` and `CrossExchangeOpportunity` without mutating inputs, placing orders, managing balances, or using AI.
+- **Modules:** `app/risk/policy.py` (`RiskPolicy`), `app/risk/models.py` (`RiskContext`, `RiskAssessment`), `app/risk/engine.py` (`RiskEngine`), `app/risk/integration.py` (`EvaluatedOpportunity`, `evaluate_opportunity`, `evaluate_opportunities`).
+- **Separate approval gate (NOT trade execution):** Risk evaluation wraps each scanned `TriangularOpportunity` or `CrossExchangeOpportunity` alongside a separate `RiskAssessment` without modifying the original opportunity, recalculating profitability, altering `execution_eligibility`, or placing any orders. Failures fail closed (`approved=False`, `risk_status="rejected"`).
 - **Explicit Decimal limits (no permissive defaults):** `currency`, `max_trade_notional`, `max_daily_loss`, `max_open_exposure`, `min_net_profit`, and `min_net_return_percent`. Negative, `NaN`, `Infinity`, and out-of-range percentage inputs are rejected.
 - **Boundary rules:**
   - `notional <= max_trade_notional` (inclusive upper bound)
@@ -208,7 +208,17 @@ pytest -m integration -v
   - `daily_pnl <= -max_daily_loss` (hard stop; rejects at or beyond limit)
   - `net_profit >= min_net_profit` (inclusive lower bound)
   - `net_return_percent >= min_net_return_percent` (inclusive lower bound)
-- **Strict rejection:** Collects all simultaneous violations, never treats missing values as zero, and requires `is_mathematically_profitable == True` and `execution_eligibility == "eligible"`.
+- **Strict rejection:** Collects all simultaneous violations, never treats missing values as zero, independently requires `constraints_status == "passed"`, `data_freshness_status == "fresh"` (cross-exchange), `residual_valuation_status == "complete"` (triangular), `capital_availability_status == "available"` (cross-exchange), `is_mathematically_profitable == True`, and `execution_eligibility == "eligible"`.
+- **Risk-enabled CLI example** (all policy and context flags are required when enabled; existing scans remain unchanged when omitted):
+  ```powershell
+  python run.py --scan-cross-exchange --investment 9000 `
+    --exchange-fee binance=0.001 --exchange-fee kraken=0.002 `
+    --enable-risk-check --risk-currency USDT `
+    --max-trade-notional 10000 --max-daily-loss 100 --max-open-exposure 15000 `
+    --risk-min-net-profit 1 --risk-min-net-return-percent 0.30 `
+    --daily-pnl 0 --open-exposure 0
+  ```
+  When enabled, JSON reports written to `data/scans/` contain `{"opportunity": ..., "risk_assessment": ...}` entries for every evaluated opportunity (including rejected ones).
 
 ---
 
