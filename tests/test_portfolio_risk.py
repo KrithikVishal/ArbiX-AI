@@ -248,6 +248,44 @@ class TestDailyPnLAndValidation:
             engine.evaluate_portfolio([], ordering="random")  # type: ignore[arg-type]
 
 
+class TestPolicyConsistency:
+    def test_no_override_uses_underlying_risk_engine_policy(self) -> None:
+        base_policy = _policy()
+        risk_engine = RiskEngine(base_policy)
+        portfolio_engine = PortfolioRiskEngine(risk_engine, _context())
+        assert portfolio_engine.policy == base_policy
+        res = portfolio_engine.evaluate_portfolio([_tri()], now=_now())
+        assert res.screening_policy == risk_engine.policy
+
+    def test_identical_policy_override_accepted(self) -> None:
+        base_policy = _policy()
+        identical_override = _policy()
+        risk_engine = RiskEngine(base_policy)
+        portfolio_engine = PortfolioRiskEngine(
+            risk_engine, _context(), policy=identical_override
+        )
+        assert portfolio_engine.policy == risk_engine.policy
+        res = portfolio_engine.evaluate_portfolio([_tri()], now=_now())
+        assert res.screening_policy == risk_engine.policy
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("max_trade_notional", Decimal("2000")),
+            ("max_daily_loss", Decimal("100")),
+            ("max_open_exposure", Decimal("3000")),
+            ("min_net_profit", Decimal("10")),
+            ("min_net_return_percent", Decimal("1.00")),
+            ("currency", "INR"),
+        ],
+    )
+    def test_mismatched_policy_override_field_rejected(self, field: str, value: object) -> None:
+        base_policy = _policy()
+        override = _policy(**{field: value})
+        with pytest.raises(ValueError, match=f"Policy mismatch.*{field}"):
+            PortfolioRiskEngine(RiskEngine(base_policy), _context(), policy=override)
+
+
 class TestDeterministicCandidateOrdering:
     def test_different_orderings_produce_deterministic_different_sets_and_preserve_indexes(self) -> None:
         # max_open_exposure = 1000

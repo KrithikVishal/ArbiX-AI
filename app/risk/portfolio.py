@@ -98,16 +98,26 @@ class PortfolioRiskEngine:
         *,
         policy: RiskPolicy | None = None,
     ) -> None:
-        screening_policy = policy if policy is not None else risk_engine.policy
+        if policy is None:
+            screening_policy = risk_engine.policy
+        else:
+            if policy != risk_engine.policy:
+                differing_fields = [
+                    field_name
+                    for field_name in type(risk_engine.policy).model_fields
+                    if getattr(policy, field_name) != getattr(risk_engine.policy, field_name)
+                ]
+                raise ValueError(
+                    "Policy mismatch: portfolio screening policy override must exactly match "
+                    "RiskEngine policy. Differing field(s): "
+                    f"{', '.join(differing_fields)}."
+                )
+            screening_policy = risk_engine.policy
+
         if initial_context.currency != screening_policy.currency:
             raise ValueError(
                 f"Currency mismatch: RiskContext currency '{initial_context.currency}' does not "
                 f"match screening policy currency '{screening_policy.currency}'."
-            )
-        if risk_engine.policy.currency != screening_policy.currency:
-            raise ValueError(
-                f"Currency mismatch: RiskEngine policy currency '{risk_engine.policy.currency}' "
-                f"does not match screening policy currency '{screening_policy.currency}'."
             )
 
         self._risk_engine = risk_engine
