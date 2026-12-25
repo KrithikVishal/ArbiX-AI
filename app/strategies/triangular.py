@@ -37,6 +37,7 @@ from app.strategies.opportunity import (
     MarketConstraints,
     ResidualBalance,
     TriangularOpportunity,
+    ValuationStatus,
 )
 
 
@@ -219,31 +220,112 @@ def _walk_asks_for_exact_base(
     return quote_cost, levels_consumed
 
 
-def _estimate_asset_value_in_start_asset(
+def _validate_valuation_book(
+    book: OrderBookSnapshot,
+    *,
+    expected_exchange: str,
+    validator: MarketDataValidator,
+    reference_timestamps: Sequence[datetime],
+    max_timestamp_skew_seconds: float,
+    now: datetime | None,
+) -> str | None:
+    """Return an error reason string if ``book`` is unsafe for residual valuation."""
+    if book.exchange.lower() != expected_exchange.lower():
+        return (
+            f"WRONG_EXCHANGE ({book.symbol}): valuation book belongs to "
+            f"'{book.exchange}', expected '{expected_exchange}'."
+        )
+    validation = validator.validate_order_book(book, now=now)
+    if not validation.is_valid:
+        return f"INVALID_VALUATION_BOOK ({book.symbol}): {'; '.join(validation.error_messages)}"
+    if reference_timestamps:
+        all_ts = (*reference_timestamps, book.timestamp)
+        skew = (max(all_ts) - min(all_ts)).total_seconds()
+        if skew > max_timestamp_skew_seconds:
+            return (
+                f"VALUATION_TIMESTAMP_INCONSISTENCY ({book.symbol}): "
+                f"spread {skew:.2f}s exceeds max allowed {max_timestamp_skew_seconds:.2f}s."
+            )
+    return None
+
+
+def _value_residual_in_start_asset(
     asset: str,
     amount: Decimal,
     start_asset: str,
+    *,
+    exchange: str,
     order_books: Mapping[str, OrderBookSnapshot],
-) -> Decimal | None:
-    """Conservatively value a residual intermediate asset in ``start_asset``.
+    validator: MarketDataValidator,
+    reference_timestamps: Sequence[datetime] = (),
+    max_timestamp_skew_seconds: float = 5.0,
+    now: datetime | None = None,
+) -> tuple[Decimal | None, str | None]:
+    """Conservatively value a residual asset in ``start_asset`` using full order-book depth.
 
-    Uses best bid for ``ASSET/START`` or inverse best ask for ``START/ASSET``.
-    Returns ``None`` if no direct order book is available.
+    Rules:
+    - Direct ``ASSET/START``: sell ``amount`` against **bids** (descending).
+    - Inverse ``START/ASSET``: compute exact ``START`` cost to buy ``amount``
+      against **asks** (ascending).
+    - Validates exchange identity, staleness, empty/invalid books, and timestamp skew.
+    - Rejects valuation if full residual quantity cannot be satisfied by book depth.
+
+    Returns ``(valued_amount_or_none, failure_reason_or_none)``.
     """
     if amount <= Decimal("0"):
-        return Decimal("0")
+        return Decimal("0"), None
     if asset == start_asset:
-        return amount
+        return amount, None
 
-    direct = order_books.get(f"{asset}/{start_asset}")
-    if direct is not None and direct.best_bid is not None and direct.best_bid > Decimal("0"):
-        return amount * direct.best_bid
+    direct_symbol = f"{asset}/{start_asset}"
+    inverse_symbol = f"{start_asset}/{asset}"
+    reasons: list[str] = []
 
-    inverse = order_books.get(f"{start_asset}/{asset}")
-    if inverse is not None and inverse.best_ask is not None and inverse.best_ask > Decimal("0"):
-        return amount / inverse.best_ask
+    direct = order_books.get(direct_symbol)
+    if direct is not None:
+        invalid_reason = _validate_valuation_book(
+            direct,
+            expected_exchange=exchange,
+            validator=validator,
+            reference_timestamps=reference_timestamps,
+            max_timestamp_skew_seconds=max_timestamp_skew_seconds,
+            now=now,
+        )
+        if invalid_reason is not None:
+            reasons.append(invalid_reason)
+        else:
+            try:
+                quote_received, _base_used, _levels = _walk_bids_sell_base(direct.bids, amount)
+                return quote_received, None
+            except ConversionError as exc:
+                reasons.append(f"{exc.code} ({direct_symbol}): {exc.message}")
 
-    return None
+    inverse = order_books.get(inverse_symbol)
+    if inverse is not None:
+        invalid_reason = _validate_valuation_book(
+            inverse,
+            expected_exchange=exchange,
+            validator=validator,
+            reference_timestamps=reference_timestamps,
+            max_timestamp_skew_seconds=max_timestamp_skew_seconds,
+            now=now,
+        )
+        if invalid_reason is not None:
+            reasons.append(invalid_reason)
+        else:
+            try:
+                base_received, _quote_used, _levels = _walk_asks_buy_base(inverse.asks, amount)
+                return base_received, None
+            except ConversionError as exc:
+                reasons.append(f"{exc.code} ({inverse_symbol}): {exc.message}")
+
+    if not reasons:
+        return (
+            None,
+            f"MISSING_VALUATION_BOOK ({asset}): No {direct_symbol} or {inverse_symbol} "
+            f"order book available to value residual {amount} {asset}.",
+        )
+    return None, "; ".join(reasons)
 
 
 def convert_using_order_book(
@@ -612,59 +694,93 @@ class TriangularArbitrageEngine:
                     )
                 )
 
-        # Compute conservative total portfolio value in start_asset.
-        total_portfolio_value = final_start_asset_balance
+        # Compute conservative depth-aware total portfolio value in start_asset.
+        residual_value_total = Decimal("0")
+        valued_residuals_count = 0
         unvalued_residuals: list[ResidualBalance] = []
+        valuation_reasons: list[str] = []
+
         for asset, amount in sorted(balances.items()):
             if asset == cycle.start_asset or amount <= Decimal("0"):
                 continue
-            valuation = _estimate_asset_value_in_start_asset(
-                asset, amount, cycle.start_asset, normalized_books
+            valuation, reason = _value_residual_in_start_asset(
+                asset,
+                amount,
+                cycle.start_asset,
+                exchange=cycle.exchange,
+                order_books=normalized_books,
+                validator=self._validator,
+                reference_timestamps=timestamps,
+                max_timestamp_skew_seconds=self._max_timestamp_skew_seconds,
+                now=now,
             )
             if valuation is None:
                 unvalued_residuals.append(ResidualBalance(asset=asset, amount=amount))
+                if reason:
+                    valuation_reasons.append(reason)
             else:
-                total_portfolio_value += valuation
+                residual_value_total += valuation
+                valued_residuals_count += 1
+
+        if not unvalued_residuals:
+            residual_valuation_status: ValuationStatus = "complete"
+            total_portfolio_value: Decimal | None = final_start_asset_balance + residual_value_total
+        elif valued_residuals_count > 0:
+            residual_valuation_status = "partial"
+            total_portfolio_value = None
+        else:
+            residual_valuation_status = "unavailable"
+            total_portfolio_value = None
 
         # 4. Zero-fee reference simulation to measure gross profit and fee drag in start_asset.
         gross_profit: Decimal | None = None
         total_fees: Decimal | None = None
-        try:
-            gross_balances: dict[str, Decimal] = {cycle.start_asset: initial_investment}
-            for leg, book in zip(cycle.legs, cycle_books):
-                constraints = normalized_constraints.get(leg.symbol)
-                gross_input = gross_balances.get(leg.input_asset, Decimal("0"))
-                gross_leg = convert_using_order_book(
-                    book,
-                    input_asset=leg.input_asset,
-                    input_amount=gross_input,
-                    fee_rate=Decimal("0"),
-                    constraints=constraints,
-                )
-                gross_balances[leg.input_asset] = gross_input - gross_leg.executed_input_amount
-                gross_balances[leg.output_asset] = (
-                    gross_balances.get(leg.output_asset, Decimal("0"))
-                    + gross_leg.net_output_amount
-                )
+        if total_portfolio_value is not None:
+            try:
+                gross_balances: dict[str, Decimal] = {cycle.start_asset: initial_investment}
+                for leg, book in zip(cycle.legs, cycle_books):
+                    constraints = normalized_constraints.get(leg.symbol)
+                    gross_input = gross_balances.get(leg.input_asset, Decimal("0"))
+                    gross_leg = convert_using_order_book(
+                        book,
+                        input_asset=leg.input_asset,
+                        input_amount=gross_input,
+                        fee_rate=Decimal("0"),
+                        constraints=constraints,
+                    )
+                    gross_balances[leg.input_asset] = gross_input - gross_leg.executed_input_amount
+                    gross_balances[leg.output_asset] = (
+                        gross_balances.get(leg.output_asset, Decimal("0"))
+                        + gross_leg.net_output_amount
+                    )
 
-            gross_total_value = gross_balances.get(cycle.start_asset, Decimal("0"))
-            for asset, amount in sorted(gross_balances.items()):
-                if asset == cycle.start_asset or amount <= Decimal("0"):
-                    continue
-                val = _estimate_asset_value_in_start_asset(
-                    asset, amount, cycle.start_asset, normalized_books
-                )
-                if val is not None:
+                gross_total_value = gross_balances.get(cycle.start_asset, Decimal("0"))
+                gross_complete = True
+                for asset, amount in sorted(gross_balances.items()):
+                    if asset == cycle.start_asset or amount <= Decimal("0"):
+                        continue
+                    val, _reason = _value_residual_in_start_asset(
+                        asset,
+                        amount,
+                        cycle.start_asset,
+                        exchange=cycle.exchange,
+                        order_books=normalized_books,
+                        validator=self._validator,
+                        reference_timestamps=timestamps,
+                        max_timestamp_skew_seconds=self._max_timestamp_skew_seconds,
+                        now=now,
+                    )
+                    if val is None:
+                        gross_complete = False
+                        break
                     gross_total_value += val
 
-            gross_profit = gross_total_value - initial_investment
-            total_fees = gross_total_value - total_portfolio_value
-        except ConversionError:
-            gross_profit = None
-            total_fees = None
-
-        net_profit = total_portfolio_value - initial_investment
-        net_return_percent = (net_profit / initial_investment) * Decimal("100")
+                if gross_complete:
+                    gross_profit = gross_total_value - initial_investment
+                    total_fees = gross_total_value - total_portfolio_value
+            except ConversionError:
+                gross_profit = None
+                total_fees = None
 
         if all(s == "passed" for s in leg_statuses):
             overall_constraints_status: ConstraintCheckStatus = "passed"
@@ -673,25 +789,40 @@ class TriangularArbitrageEngine:
         else:
             overall_constraints_status = "unavailable"
 
-        is_mathematically_profitable = (
-            net_profit > Decimal("0") and net_return_percent >= self._min_profit_percent
-        )
-        if not is_mathematically_profitable:
-            rejection_reasons.append(
-                f"BELOW_MIN_PROFIT: Net return {net_return_percent:.4f}% is below "
-                f"minimum threshold {self._min_profit_percent:.4f}%."
-            )
+        net_profit: Decimal | None = None
+        net_return_percent: Decimal | None = None
 
-        if not is_mathematically_profitable or overall_constraints_status == "failed":
+        if residual_valuation_status != "complete" or total_portfolio_value is None:
+            is_mathematically_profitable = False
             execution_eligibility: ExecutionEligibility = "rejected"
-        elif overall_constraints_status == "passed":
-            execution_eligibility = "eligible"
-        else:
-            execution_eligibility = "unverified"
             rejection_reasons.append(
-                "CONSTRAINTS_UNAVAILABLE: Mathematical profit detected, but required "
-                "exchange market constraints are missing or incomplete."
+                f"RESIDUAL_VALUATION_{residual_valuation_status.upper()}: "
+                "Cannot confirm profitability without complete depth-aware residual valuation."
             )
+            rejection_reasons.extend(valuation_reasons)
+        else:
+            net_profit = total_portfolio_value - initial_investment
+            net_return_percent = (net_profit / initial_investment) * Decimal("100")
+
+            is_mathematically_profitable = (
+                net_profit > Decimal("0") and net_return_percent >= self._min_profit_percent
+            )
+            if not is_mathematically_profitable:
+                rejection_reasons.append(
+                    f"BELOW_MIN_PROFIT: Net return {net_return_percent:.4f}% is below "
+                    f"minimum threshold {self._min_profit_percent:.4f}%."
+                )
+
+            if not is_mathematically_profitable or overall_constraints_status == "failed":
+                execution_eligibility = "rejected"
+            elif overall_constraints_status == "passed":
+                execution_eligibility = "eligible"
+            else:
+                execution_eligibility = "unverified"
+                rejection_reasons.append(
+                    "CONSTRAINTS_UNAVAILABLE: Mathematical profit detected, but required "
+                    "exchange market constraints are missing or incomplete."
+                )
 
         opportunity = TriangularOpportunity(
             exchange=cycle.exchange,
@@ -703,6 +834,7 @@ class TriangularArbitrageEngine:
             total_portfolio_value=total_portfolio_value,
             residual_balances=tuple(residual_balances),
             unvalued_residuals=tuple(unvalued_residuals),
+            residual_valuation_status=residual_valuation_status,
             gross_profit=gross_profit,
             total_fees=total_fees,
             net_profit=net_profit,
@@ -726,8 +858,10 @@ class TriangularArbitrageEngine:
                 "is_mathematically_profitable": opportunity.is_mathematically_profitable,
                 "constraints_status": opportunity.constraints_status,
                 "execution_eligibility": opportunity.execution_eligibility,
+                "residual_valuation_status": opportunity.residual_valuation_status,
                 "net_return_percent": str(opportunity.net_return_percent),
                 "residual_count": len(opportunity.residual_balances),
+                "unvalued_residual_count": len(opportunity.unvalued_residuals),
             },
         )
         return opportunity

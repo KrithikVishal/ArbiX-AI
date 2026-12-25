@@ -2,7 +2,7 @@
 
 Cryptocurrency arbitrage research and **paper-trading only** platform built with Python, Pydantic, CCXT, SQLite, Streamlit, and Pytest.
 
-> **Milestones 1–3.1 Complete** — Foundation, public market-data collector, triangular arbitrage detection engine, residual balance accounting, explicit CCXT-compatible precision modes, separated execution eligibility statuses, and exchange-aware triangular market filtering. Cross-exchange arbitrage, paper execution engine, wallets, dashboard UI, AI analyst, and historical replay remain deferred to later milestones.
+> **Milestones 1–3.2 Complete** — Foundation, public market-data collector, triangular arbitrage detection engine, depth-aware residual balance valuation, explicit CCXT-compatible precision modes, separated execution eligibility statuses, and strict spot-market filtering. Cross-exchange arbitrage, paper execution engine, wallets, dashboard UI, AI analyst, and historical replay remain deferred to later milestones.
 
 ---
 
@@ -61,9 +61,9 @@ Cryptocurrency arbitrage research and **paper-trading only** platform built with
      - `sell_base` (`BASE → QUOTE`): walks **bids descending**.
      - `buy_base` (`QUOTE → BASE`): walks **asks ascending**.
      - Explicit precision modes: `decimal_places` (non-negative integer) and `tick_size` (positive `Decimal`); rejects ambiguous/unsupported modes.
-     - **Residual balance accounting**: tracks requested vs executed input/notional amounts. On buy-side precision rounding, re-walks asks for the exact rounded base quantity so leftover quote is retained as residual balance instead of discarded. Carries residual balances across all three legs and values intermediate residuals conservatively into `total_portfolio_value` when a direct book exists (otherwise records them in `unvalued_residuals`).
+     - **Depth-aware residual balance valuation**: tracks requested vs executed input/notional amounts. On buy-side precision rounding, re-walks asks for the exact rounded base quantity so leftover quote is retained as residual balance instead of discarded. Intermediate residuals are valued strictly using validated, same-exchange, full-depth order books (direct `ASSET/START` bids descending, or inverse `START/ASSET` asks ascending) with `residual_valuation_status` (`complete`, `partial`, or `unavailable`). Incomplete valuations clear `total_portfolio_value` and block profitability/eligibility.
      - **Execution verification statuses**:
-       - `is_mathematically_profitable`: net return after fees and order-book depth meets `min_profit_percent`.
+       - `is_mathematically_profitable`: requires `residual_valuation_status == "complete"` and net return after fees and order-book depth meeting `min_profit_percent`.
        - `constraints_status`: `passed` (all 3 legs have complete `min_amount`, `min_cost`, and `amount_precision` metadata and pass), `failed` (violation or invalid precision), or `unavailable` (any required metadata missing).
        - `execution_eligibility`: `eligible` (mathematically profitable + constraints `passed`), `unverified` (mathematically profitable + constraints `unavailable`), or `rejected`.
 
@@ -106,6 +106,7 @@ ArbiX-AI/
 │   ├── test_integration_public.py
 │   ├── test_market_models.py
 │   ├── test_milestone3_1.py
+│   ├── test_milestone3_2.py
 │   ├── test_triangular.py
 │   └── test_validator.py
 ├── data/.gitkeep
@@ -120,11 +121,11 @@ ArbiX-AI/
 
 ---
 
-## Windows Installation (PowerShell)
+## Windows Installation (PowerShell — Python 3.12.16)
 
 ```powershell
 cd ArbiX-AI
-py -3.11 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r requirements.txt

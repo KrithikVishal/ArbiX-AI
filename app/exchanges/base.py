@@ -295,12 +295,20 @@ class CCXTPublicExchangeAdapter(ExchangeAdapter):
 
         spot_symbols: list[str] = []
         for sym, meta in markets.items():
-            if not isinstance(sym, str) or "/" not in sym:
+            if not isinstance(sym, str) or "/" not in sym or ":" in sym:
                 continue
             if isinstance(meta, dict):
                 if meta.get("active") is False:
                     continue
-                if meta.get("spot") is False:
+                if any(
+                    meta.get(flag) is True
+                    for flag in ("swap", "future", "option", "contract", "linear", "inverse")
+                ):
+                    continue
+                market_type = meta.get("type")
+                if market_type is not None and str(market_type).lower() != "spot":
+                    continue
+                if "spot" in meta and meta.get("spot") is not True:
                     continue
             spot_symbols.append(sym.strip().upper())
 

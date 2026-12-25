@@ -9,6 +9,7 @@ from app.strategies.opportunity import (
     PrecisionMode,
     ResidualBalance,
     TriangularOpportunity,
+    ValuationStatus,
 )
 from app.strategies.triangular import (
     ConversionError,
@@ -28,6 +29,7 @@ __all__ = [
     "TriangularCycle",
     "TriangularLeg",
     "TriangularOpportunity",
+    "ValuationStatus",
     "convert_using_order_book",
     "find_triangular_cycles",
 ]

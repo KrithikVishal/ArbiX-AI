@@ -20,6 +20,7 @@ from app.strategies.cycle_finder import ConversionDirection
 ConstraintCheckStatus = Literal["passed", "failed", "unavailable"]
 ExecutionEligibility = Literal["eligible", "unverified", "rejected"]
 PrecisionMode = Literal["decimal_places", "tick_size"]
+ValuationStatus = Literal["complete", "partial", "unavailable"]
 
 _SUPPORTED_PRECISION_MODES = frozenset({"decimal_places", "tick_size"})
 
@@ -221,6 +222,10 @@ class TriangularOpportunity(BaseModel):
     )
     residual_balances: tuple[ResidualBalance, ...] = Field(default_factory=tuple)
     unvalued_residuals: tuple[ResidualBalance, ...] = Field(default_factory=tuple)
+    residual_valuation_status: ValuationStatus = Field(
+        default="unavailable",
+        description="Status of depth-aware residual valuation: complete, partial, or unavailable.",
+    )
     gross_profit: Decimal | None = None
     total_fees: Decimal | None = None
     net_profit: Decimal | None = None
