@@ -235,6 +235,15 @@ pytest -m integration -v
 
 ---
 
+## Paper Trading Architecture (Milestone 6.0)
+
+- **Modules:** `app/trading/exceptions.py`, `app/trading/config.py` (`PaperTradingConfig`), `app/trading/models.py` (`PaperOrder`, `PaperFill`, `PaperExecution`, `ExecutionSummary`), `app/trading/engine.py` (`PaperExecutionRequest`, `PaperTradingEngine`).
+- **Separation of concerns:** Opportunity detection (`app/strategies/`), pre-trade risk approval (`app/risk/`), and offline paper execution (`app/trading/`) are strictly decoupled. `PaperTradingEngine` requires both `PaperTradingConfig(enabled=True, starting_balance=...)` and an approved risk or portfolio screening decision before it can be initialized.
+- **Offline-only scope:** Uses finite `Decimal` values, timezone-aware UTC timestamps, and immutable Pydantic v2 records. No exchange credentials, API keys, wallets, deposits, withdrawals, transfers, or live order-placement calls are permitted.
+- **Milestone 6.0 vs. Milestone 6.1:** Milestone 6.0 provides the typed execution models, configuration, exception hierarchy, and engine interface **only** — no order-book matching, simulated fills, balance mutation, or persistence occurs yet. `build_orders()`, `execute()`, and `summarize()` raise `NotImplementedError` pending Milestone 6.1 implementation and review.
+
+---
+
 ## Known Limitations
 
 - Automatic fetching of exchange market constraints (`min_amount`, `min_cost`, `amount_precision`, `price_precision`) from CCXT into snapshots is not yet implemented; without supplied metadata, profitable opportunities are explicitly reported as `unverified` (`constraints_status="unavailable"`).
