@@ -233,6 +233,361 @@ class TestPaperExecution:
                 started_at=_utc_now(),
             )
 
+    def test_rejects_exchange_symbol_and_side_mismatch_between_order_and_fill(self) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=1)
+        order = _order(status="filled", created_at=t0, updated_at=t1)
+
+        with pytest.raises(ValidationError, match="exchange_id"):
+            PaperExecution(
+                execution_id="exec-ex",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(order,),
+                fills=(_fill(exchange_id="kraken", filled_at=t1),),
+                status="completed",
+                started_at=t0,
+                completed_at=t1,
+            )
+        with pytest.raises(ValidationError, match="symbol"):
+            PaperExecution(
+                execution_id="exec-sym",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(order,),
+                fills=(_fill(symbol="ETH/USDT", filled_at=t1),),
+                status="completed",
+                started_at=t0,
+                completed_at=t1,
+            )
+        with pytest.raises(ValidationError, match="side"):
+            PaperExecution(
+                execution_id="exec-side",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(order,),
+                fills=(_fill(side="sell", filled_at=t1),),
+                status="completed",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+    def test_rejects_invalid_fill_and_execution_timestamps(self) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=2)
+        t2 = t0 + timedelta(seconds=5)
+        order = _order(status="filled", created_at=t1, updated_at=t2)
+
+        # Fill before order creation timestamp
+        with pytest.raises(ValidationError, match="created_at"):
+            PaperExecution(
+                execution_id="exec-ts-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(order,),
+                fills=(_fill(filled_at=t0),),
+                status="completed",
+                started_at=t0,
+                completed_at=t2,
+            )
+
+        # Fill before execution started_at
+        order2 = _order(status="filled", created_at=t0, updated_at=t2)
+        with pytest.raises(ValidationError, match="started_at"):
+            PaperExecution(
+                execution_id="exec-ts-2",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(order2,),
+                fills=(_fill(filled_at=t0),),
+                status="completed",
+                started_at=t1,
+                completed_at=t2,
+            )
+
+        # Fill after execution completed_at
+        with pytest.raises(ValidationError, match="completed_at"):
+            PaperExecution(
+                execution_id="exec-ts-3",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(order2,),
+                fills=(_fill(filled_at=t2 + timedelta(seconds=1)),),
+                status="completed",
+                started_at=t0,
+                completed_at=t2,
+            )
+
+        # Execution completed_at before started_at
+        with pytest.raises(ValidationError, match="cannot be earlier than started_at"):
+            PaperExecution(
+                execution_id="exec-ts-4",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(order2,),
+                fills=(_fill(filled_at=t1),),
+                status="completed",
+                started_at=t2,
+                completed_at=t0,
+            )
+
+    def test_rejects_single_or_aggregate_fill_exceeding_requested_quantity(self) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=1)
+        order = _order(requested_quantity=Decimal("0.01"), status="filled", created_at=t0, updated_at=t1)
+
+        with pytest.raises(ValidationError, match="exceeds requested_quantity"):
+            PaperExecution(
+                execution_id="exec-over-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(order,),
+                fills=(_fill(filled_quantity=Decimal("0.011"), filled_at=t1),),
+                status="completed",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+        with pytest.raises(ValidationError, match="exceeds requested_quantity"):
+            PaperExecution(
+                execution_id="exec-over-2",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(order,),
+                fills=(
+                    _fill(fill_id="f1", filled_quantity=Decimal("0.006"), filled_at=t1),
+                    _fill(fill_id="f2", filled_quantity=Decimal("0.005"), filled_at=t1),
+                ),
+                status="completed",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+    def test_accepts_multiple_fills_summing_exactly_to_requested_quantity(self) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=1)
+        order = _order(requested_quantity=Decimal("0.3"), status="filled", created_at=t0, updated_at=t1)
+        execution = PaperExecution(
+            execution_id="exec-exact",
+            opportunity_id="opp-1",
+            risk_assessment=_approved_assessment(),
+            orders=(order,),
+            fills=(
+                _fill(fill_id="f1", filled_quantity=Decimal("0.1"), filled_at=t1),
+                _fill(fill_id="f2", filled_quantity=Decimal("0.2"), filled_at=t1),
+            ),
+            status="completed",
+            started_at=t0,
+            completed_at=t1,
+        )
+        assert execution.status == "completed"
+
+    def test_validates_order_status_against_aggregate_fills(self) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=1)
+
+        # filled order with insufficient quantity
+        with pytest.raises(ValidationError, match="must exactly equal"):
+            PaperExecution(
+                execution_id="exec-st-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="filled", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),),
+                fills=(_fill(filled_quantity=Decimal("0.009"), filled_at=t1),),
+                status="completed",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+        # pending order with fills
+        with pytest.raises(ValidationError, match="Pending order"):
+            PaperExecution(
+                execution_id="exec-st-2",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="pending", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),),
+                fills=(_fill(filled_quantity=Decimal("0.005"), filled_at=t1),),
+                status="partially_executed",
+                started_at=t0,
+            )
+
+        # rejected order with fills
+        with pytest.raises(ValidationError, match="Rejected order"):
+            PaperExecution(
+                execution_id="exec-st-3",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="rejected", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),),
+                fills=(_fill(filled_quantity=Decimal("0.005"), filled_at=t1),),
+                status="failed",
+                started_at=t0,
+                completed_at=t1,
+                failure_reasons=("REJECTED_BY_SIMULATOR",),
+            )
+
+        # cancelled order with full fill rejected
+        with pytest.raises(ValidationError, match="Cancelled order"):
+            PaperExecution(
+                execution_id="exec-st-4",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="cancelled", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),),
+                fills=(_fill(filled_quantity=Decimal("0.01"), filled_at=t1),),
+                status="cancelled",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+        # cancelled order with partial fill accepted
+        exec_partial_cancel = PaperExecution(
+            execution_id="exec-st-5",
+            opportunity_id="opp-1",
+            risk_assessment=_approved_assessment(),
+            orders=(_order(status="cancelled", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),),
+            fills=(_fill(filled_quantity=Decimal("0.004"), filled_at=t1),),
+            status="cancelled",
+            started_at=t0,
+            completed_at=t1,
+        )
+        assert exec_partial_cancel.status == "cancelled"
+
+    def test_completed_execution_rejects_pending_partial_or_unfilled_orders(self) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=1)
+
+        # completed with pending order (no fills)
+        with pytest.raises(ValidationError, match="at least one fill"):
+            PaperExecution(
+                execution_id="exec-comp-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="pending", created_at=t0, updated_at=t1),),
+                fills=(),
+                status="completed",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+        # completed with partially_filled order
+        with pytest.raises(ValidationError, match="every order to be filled"):
+            PaperExecution(
+                execution_id="exec-comp-2",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="partially_filled", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),),
+                fills=(_fill(filled_quantity=Decimal("0.005"), filled_at=t1),),
+                status="completed",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+        # completed with multiple orders where one is unfilled
+        with pytest.raises(ValidationError, match="every order to be filled"):
+            PaperExecution(
+                execution_id="exec-comp-3",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(
+                    _order(order_id="ord-1", status="filled", created_at=t0, updated_at=t1),
+                    _order(order_id="ord-2", status="pending", created_at=t0, updated_at=t1),
+                ),
+                fills=(_fill(order_id="ord-1", filled_at=t1),),
+                status="completed",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+    def test_cancelled_and_failed_and_pending_lifecycle_consistency(self) -> None:
+        t0 = _utc_now()
+        t1 = t0 + timedelta(seconds=1)
+
+        # cancelled without completed_at
+        with pytest.raises(ValidationError, match="completed_at"):
+            PaperExecution(
+                execution_id="exec-c-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="cancelled", created_at=t0, updated_at=t1),),
+                status="cancelled",
+                started_at=t0,
+                completed_at=None,
+            )
+
+        # cancelled with failure_reasons
+        with pytest.raises(ValidationError, match="failure_reasons"):
+            PaperExecution(
+                execution_id="exec-c-2",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="cancelled", created_at=t0, updated_at=t1),),
+                status="cancelled",
+                started_at=t0,
+                completed_at=t1,
+                failure_reasons=("SHOULD_NOT_BE_HERE",),
+            )
+
+        # cancelled with pending order
+        with pytest.raises(ValidationError, match="pending orders"):
+            PaperExecution(
+                execution_id="exec-c-3",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="pending", created_at=t0, updated_at=t1),),
+                status="cancelled",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+        # failed without completed_at
+        with pytest.raises(ValidationError, match="completed_at"):
+            PaperExecution(
+                execution_id="exec-f-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                status="failed",
+                started_at=t0,
+                completed_at=None,
+                failure_reasons=("INSUFFICIENT_DEPTH",),
+            )
+
+        # valid failed execution
+        failed_exec = PaperExecution(
+            execution_id="exec-f-ok",
+            opportunity_id="opp-1",
+            risk_assessment=_approved_assessment(),
+            orders=(_order(status="rejected", created_at=t0, updated_at=t1),),
+            status="failed",
+            started_at=t0,
+            completed_at=t1,
+            failure_reasons=("INSUFFICIENT_DEPTH",),
+        )
+        assert failed_exec.status == "failed"
+
+        # partially_executed with completed_at rejected
+        with pytest.raises(ValidationError, match="cannot set completed_at"):
+            PaperExecution(
+                execution_id="exec-p-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="partially_filled", requested_quantity=Decimal("0.01"), created_at=t0, updated_at=t1),),
+                fills=(_fill(filled_quantity=Decimal("0.004"), filled_at=t1),),
+                status="partially_executed",
+                started_at=t0,
+                completed_at=t1,
+            )
+
+        # pending with fills rejected
+        with pytest.raises(ValidationError, match="cannot contain fills"):
+            PaperExecution(
+                execution_id="exec-pend-1",
+                opportunity_id="opp-1",
+                risk_assessment=_approved_assessment(),
+                orders=(_order(status="filled", created_at=t0, updated_at=t1),),
+                fills=(_fill(filled_at=t1),),
+                status="pending",
+                started_at=t0,
+            )
+
 
 class TestExecutionSummary:
     def test_valid_summary_normalizes_currency_keys(self) -> None:
@@ -250,6 +605,56 @@ class TestExecutionSummary:
             "BTC": Decimal("0.0001"),
         }
         assert summary.total_notional_by_quote_currency == {"USDT": Decimal("4500")}
+
+    def test_currency_aggregations_are_deeply_immutable(self) -> None:
+        source_fees = {"usdt": Decimal("1.25")}
+        source_notional = {"usdt": Decimal("4500")}
+        summary = ExecutionSummary(
+            execution_count=1,
+            completed_count=1,
+            failed_count=0,
+            partially_executed_count=0,
+            total_filled_quantity=Decimal("0.05"),
+            total_fees_by_currency=source_fees,
+            total_notional_by_quote_currency=source_notional,
+        )
+
+        # Mutating caller dictionaries does not affect the summary
+        source_fees["usdt"] = Decimal("999")
+        source_notional["eth"] = Decimal("100")
+        assert summary.total_fees_by_currency["USDT"] == Decimal("1.25")
+        assert "ETH" not in summary.total_notional_by_quote_currency
+
+        # Direct mutation on both summary mappings is rejected
+        with pytest.raises(TypeError):
+            summary.total_fees_by_currency["USDT"] = Decimal("0")  # type: ignore[index]
+        with pytest.raises(TypeError):
+            del summary.total_fees_by_currency["USDT"]  # type: ignore[attr-defined]
+        with pytest.raises(TypeError):
+            summary.total_notional_by_quote_currency["USDT"] = Decimal("0")  # type: ignore[index]
+        with pytest.raises(TypeError):
+            del summary.total_notional_by_quote_currency["USDT"]  # type: ignore[attr-defined]
+
+    def test_summary_serializes_and_round_trips_cleanly(self) -> None:
+        summary = ExecutionSummary(
+            execution_count=1,
+            completed_count=1,
+            failed_count=0,
+            partially_executed_count=0,
+            total_filled_quantity=Decimal("0.05"),
+            total_fees_by_currency={"usdt": Decimal("1.25")},
+            total_notional_by_quote_currency={"usdt": Decimal("4500")},
+        )
+        dumped = summary.model_dump()
+        assert dumped["total_fees_by_currency"] == {"USDT": Decimal("1.25")}
+        assert dumped["total_notional_by_quote_currency"] == {"USDT": Decimal("4500")}
+        assert isinstance(dumped["total_fees_by_currency"], dict)
+
+        json_str = summary.model_dump_json()
+        restored = ExecutionSummary.model_validate_json(json_str)
+        assert restored == summary
+        with pytest.raises(TypeError):
+            restored.total_fees_by_currency["USDT"] = Decimal("0")  # type: ignore[index]
 
     def test_rejects_case_collision_in_currency_maps(self) -> None:
         with pytest.raises(ValidationError):

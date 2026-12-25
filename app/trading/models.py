@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 from app.data.models import _normalize_utc_timestamp
 from app.risk.models import RiskAssessment
@@ -223,6 +224,17 @@ class PaperExecution(BaseModel):
 
     Retains the originating ``RiskAssessment`` alongside orders, fills, status,
     timestamps, and any failure reasons.
+
+    Lifecycle semantics:
+        - ``pending`` (non-terminal): no ``completed_at``, no fills, no failure reasons.
+        - ``partially_executed`` (non-terminal): no ``completed_at``, no failure reasons,
+          at least one order and one fill, and not all orders fully filled.
+        - ``completed`` (terminal): requires ``completed_at``, at least one order,
+          at least one fill, no failure reasons, and every order in ``filled`` status
+          with exact aggregate filled quantity equal to ``requested_quantity``.
+        - ``failed`` (terminal): requires ``completed_at`` and at least one failure reason.
+        - ``cancelled`` (terminal): requires ``completed_at``, no failure reasons, and
+          no orders remaining in ``pending`` status.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
@@ -266,26 +278,99 @@ class PaperExecution(BaseModel):
                 f"started_at ({self.started_at.isoformat()})."
             )
 
-        order_ids: set[str] = set()
+        orders_by_id: dict[str, PaperOrder] = {}
         for order in self.orders:
-            if order.order_id in order_ids:
+            if order.order_id in orders_by_id:
                 raise ValueError(f"Duplicate order_id '{order.order_id}' in execution.")
             if order.opportunity_id != self.opportunity_id:
                 raise ValueError(
                     f"Order '{order.order_id}' opportunity_id '{order.opportunity_id}' "
                     f"does not match execution opportunity_id '{self.opportunity_id}'."
                 )
-            order_ids.add(order.order_id)
+            orders_by_id[order.order_id] = order
 
+        filled_by_order: dict[str, Decimal] = {
+            order_id: Decimal("0") for order_id in orders_by_id
+        }
         fill_ids: set[str] = set()
         for fill in self.fills:
             if fill.fill_id in fill_ids:
                 raise ValueError(f"Duplicate fill_id '{fill.fill_id}' in execution.")
-            if fill.order_id not in order_ids:
+            order = orders_by_id.get(fill.order_id)
+            if order is None:
                 raise ValueError(
                     f"Fill '{fill.fill_id}' references unknown order_id '{fill.order_id}'."
                 )
+            if fill.exchange_id != order.exchange_id:
+                raise ValueError(
+                    f"Fill '{fill.fill_id}' exchange_id '{fill.exchange_id}' does not match "
+                    f"order '{order.order_id}' exchange_id '{order.exchange_id}'."
+                )
+            if fill.symbol != order.symbol:
+                raise ValueError(
+                    f"Fill '{fill.fill_id}' symbol '{fill.symbol}' does not match "
+                    f"order '{order.order_id}' symbol '{order.symbol}'."
+                )
+            if fill.side != order.side:
+                raise ValueError(
+                    f"Fill '{fill.fill_id}' side '{fill.side}' does not match "
+                    f"order '{order.order_id}' side '{order.side}'."
+                )
+            if fill.filled_at < order.created_at:
+                raise ValueError(
+                    f"Fill '{fill.fill_id}' filled_at ({fill.filled_at.isoformat()}) "
+                    f"cannot precede order '{order.order_id}' created_at "
+                    f"({order.created_at.isoformat()})."
+                )
+            if fill.filled_at < self.started_at:
+                raise ValueError(
+                    f"Fill '{fill.fill_id}' filled_at ({fill.filled_at.isoformat()}) "
+                    f"cannot precede execution started_at ({self.started_at.isoformat()})."
+                )
+            if self.completed_at is not None and fill.filled_at > self.completed_at:
+                raise ValueError(
+                    f"Fill '{fill.fill_id}' filled_at ({fill.filled_at.isoformat()}) "
+                    f"cannot follow execution completed_at ({self.completed_at.isoformat()})."
+                )
+
+            new_total = filled_by_order[order.order_id] + fill.filled_quantity
+            if new_total > order.requested_quantity:
+                raise ValueError(
+                    f"Aggregate filled quantity ({new_total}) for order '{order.order_id}' "
+                    f"exceeds requested_quantity ({order.requested_quantity})."
+                )
+            filled_by_order[order.order_id] = new_total
             fill_ids.add(fill.fill_id)
+
+        for order_id, order in orders_by_id.items():
+            total_filled = filled_by_order[order_id]
+            if order.status == "pending" and total_filled != Decimal("0"):
+                raise ValueError(
+                    f"Pending order '{order_id}' cannot have fills "
+                    f"(aggregate filled={total_filled})."
+                )
+            if order.status == "partially_filled" and not (
+                Decimal("0") < total_filled < order.requested_quantity
+            ):
+                raise ValueError(
+                    f"partially_filled order '{order_id}' must have "
+                    f"0 < filled ({total_filled}) < requested_quantity ({order.requested_quantity})."
+                )
+            if order.status == "filled" and total_filled != order.requested_quantity:
+                raise ValueError(
+                    f"filled order '{order_id}' aggregate filled quantity ({total_filled}) "
+                    f"must exactly equal requested_quantity ({order.requested_quantity})."
+                )
+            if order.status == "rejected" and total_filled != Decimal("0"):
+                raise ValueError(
+                    f"Rejected order '{order_id}' cannot have fills "
+                    f"(aggregate filled={total_filled})."
+                )
+            if order.status == "cancelled" and total_filled >= order.requested_quantity:
+                raise ValueError(
+                    f"Cancelled order '{order_id}' aggregate filled quantity ({total_filled}) "
+                    f"must be less than requested_quantity ({order.requested_quantity})."
+                )
 
         if self.status == "completed":
             if self.completed_at is None:
@@ -296,33 +381,82 @@ class PaperExecution(BaseModel):
                 raise ValueError("completed execution must contain at least one fill.")
             if self.failure_reasons:
                 raise ValueError("completed execution cannot contain failure_reasons.")
+            unfilled = [
+                order.order_id for order in self.orders if order.status != "filled"
+            ]
+            if unfilled:
+                raise ValueError(
+                    f"completed execution requires every order to be filled; "
+                    f"non-filled orders: {unfilled}."
+                )
         elif self.status == "partially_executed":
+            if self.completed_at is not None:
+                raise ValueError("partially_executed execution cannot set completed_at.")
+            if self.failure_reasons:
+                raise ValueError("partially_executed execution cannot contain failure_reasons.")
             if not self.orders:
                 raise ValueError("partially_executed execution must contain at least one order.")
             if not self.fills:
                 raise ValueError("partially_executed execution must contain at least one fill.")
+            if all(order.status == "filled" for order in self.orders):
+                raise ValueError(
+                    "partially_executed execution cannot have all orders fully filled."
+                )
         elif self.status == "failed":
+            if self.completed_at is None:
+                raise ValueError("failed execution must set completed_at.")
             if not self.failure_reasons:
                 raise ValueError("failed execution must include at least one failure reason.")
+        elif self.status == "cancelled":
+            if self.completed_at is None:
+                raise ValueError("cancelled execution must set completed_at.")
+            if self.failure_reasons:
+                raise ValueError("cancelled execution cannot contain failure_reasons.")
+            pending_orders = [
+                order.order_id for order in self.orders if order.status == "pending"
+            ]
+            if pending_orders:
+                raise ValueError(
+                    f"cancelled execution cannot contain pending orders: {pending_orders}."
+                )
         elif self.status == "pending":
             if self.completed_at is not None:
                 raise ValueError("pending execution cannot set completed_at.")
+            if self.fills:
+                raise ValueError("pending execution cannot contain fills.")
+            if self.failure_reasons:
+                raise ValueError("pending execution cannot contain failure_reasons.")
 
         return self
 
 
 class ExecutionSummary(BaseModel):
-    """Immutable aggregate summary across one or more paper executions."""
+    """Deeply immutable aggregate summary across one or more paper executions.
 
-    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+    Currency aggregations are stored as read-only ``MappingProxyType`` views
+    backed by private normalized copies so callers cannot mutate entries after
+    construction. Custom serializers emit standard dictionaries for JSON and
+    Python serialization.
+    """
+
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        str_strip_whitespace=True,
+        arbitrary_types_allowed=True,
+    )
 
     execution_count: int = Field(..., ge=0)
     completed_count: int = Field(..., ge=0)
     failed_count: int = Field(..., ge=0)
     partially_executed_count: int = Field(..., ge=0)
     total_filled_quantity: Decimal = Field(default=Decimal("0"))
-    total_fees_by_currency: dict[str, Decimal] = Field(default_factory=dict)
-    total_notional_by_quote_currency: dict[str, Decimal] = Field(default_factory=dict)
+    total_fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    total_notional_by_quote_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     @field_validator(
         "execution_count",
@@ -348,13 +482,19 @@ class ExecutionSummary(BaseModel):
 
     @field_validator("total_fees_by_currency", mode="before")
     @classmethod
-    def validate_fees_map(cls, value: object) -> dict[str, Decimal]:
-        return _validate_currency_decimal_map(value, "total_fees_by_currency")
+    def validate_fees_map(cls, value: object) -> MappingProxyType[str, Decimal]:
+        return MappingProxyType(_validate_currency_decimal_map(value, "total_fees_by_currency"))
 
     @field_validator("total_notional_by_quote_currency", mode="before")
     @classmethod
-    def validate_notional_map(cls, value: object) -> dict[str, Decimal]:
-        return _validate_currency_decimal_map(value, "total_notional_by_quote_currency")
+    def validate_notional_map(cls, value: object) -> MappingProxyType[str, Decimal]:
+        return MappingProxyType(
+            _validate_currency_decimal_map(value, "total_notional_by_quote_currency")
+        )
+
+    @field_serializer("total_fees_by_currency", "total_notional_by_quote_currency")
+    def serialize_currency_map(self, value: MappingProxyType[str, Decimal]) -> dict[str, Decimal]:
+        return dict(value)
 
     @model_validator(mode="after")
     def validate_counts(self) -> "ExecutionSummary":
