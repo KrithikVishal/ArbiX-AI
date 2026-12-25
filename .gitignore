@@ -22,6 +22,7 @@ data/*.db
 data/*.db-journal
 data/*.db-wal
 data/snapshots/*.json
+data/scans/*.json
 logs/*.log
 
 # IDE & OS

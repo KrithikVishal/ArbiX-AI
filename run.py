@@ -1,4 +1,4 @@
-"""ArbiX AI — Entry point (Milestones 1, 2 & 3).
+"""ArbiX AI — Entry point (Milestones 1–4.0).
 
 Modes:
 - Default: validate configuration and display the active paper-trading setup.
@@ -6,15 +6,22 @@ Modes:
   the validated snapshot locally under ``data/snapshots/``.
 - ``--scan-triangular``: load a stored snapshot, discover triangular cycles,
   evaluate profitability, and print a structured report.
+- ``--scan-cross-exchange``: load a stored snapshot, evaluate both directions
+  for common spot pairs across pairs of exchanges, save results atomically
+  under ``data/scans/``, and print a ranked report.
 
-No cross-exchange arbitrage, real trading, execution engine, dashboard, or AI
-features are implemented yet.
+No real trading, execution engine, wallets, dashboard, or AI features are
+implemented yet.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
+import tempfile
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Sequence
@@ -27,7 +34,29 @@ from app.data.validator import MarketDataValidator
 from app.exchanges.factory import ExchangeFactory
 from app.logging_config import configure_logging
 from app.risk.fees import FeeSchedule
+from app.strategies.cross_exchange import CrossExchangeArbitrageEngine
 from app.strategies.triangular import TriangularArbitrageEngine
+
+DEFAULT_SCAN_DIR = Path("data") / "scans"
+
+
+def _save_json_atomic(target_path: Path, payload: object) -> Path:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target_path.parent),
+        prefix=".tmp_",
+        suffix=".json",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(serialized)
+        os.replace(tmp_name, target_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return target_path
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -43,10 +72,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Load a stored snapshot and evaluate triangular arbitrage cycles.",
     )
     parser.add_argument(
+        "--scan-cross-exchange",
+        action="store_true",
+        help="Load a stored snapshot and evaluate cross-exchange spot arbitrage.",
+    )
+    parser.add_argument(
         "--snapshot",
         type=Path,
         default=None,
-        help="Explicit snapshot JSON path for --scan-triangular (defaults to latest).",
+        help="Explicit snapshot JSON path for scan modes (defaults to latest).",
     )
     parser.add_argument(
         "--start-asset",
@@ -56,18 +90,23 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--investment",
         default="100",
-        help="Initial investment amount in start-asset units (default: 100).",
+        help="Initial quote/start-asset investment amount for scans (default: 100).",
     )
     parser.add_argument(
         "--fee-rate",
         default="0.001",
-        help="Default taker fee fraction per leg for CLI scan (default: 0.001 = 0.10%%).",
+        help="Default taker fee fraction per leg for CLI scans (default: 0.001 = 0.10%%).",
+    )
+    parser.add_argument(
+        "--min-net-profit",
+        default="0",
+        help="Minimum net profit in quote currency for --scan-cross-exchange (default: 0).",
     )
     parser.add_argument(
         "--max-timestamp-skew",
         type=float,
         default=5.0,
-        help="Max allowed timestamp spread across a cycle's order books in seconds.",
+        help="Max allowed timestamp spread across order books in seconds.",
     )
     parser.add_argument(
         "--exchanges",
@@ -99,6 +138,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_SNAPSHOT_DIR,
         help="Directory to store JSON market-data snapshots.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_SCAN_DIR,
+        help="Directory to store JSON scan reports (default: data/scans).",
     )
     parser.add_argument(
         "--log-file",
@@ -217,6 +262,104 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"[{opp.execution_eligibility.upper()}] [{math_status}] "
                 f"{opp.exchange} | {opp.path} | net={net_prof} ({net_ret}) | "
                 f"constraints={opp.constraints_status} | residuals={len(opp.residual_balances)}"
+            )
+            for reason in opp.rejection_reasons:
+                print(f"    reason: {reason}")
+        return 0
+
+    if args.scan_cross_exchange:
+        logger = configure_logging(log_file=args.log_file)
+        storage = SnapshotStorage(args.snapshot_dir)
+        try:
+            if args.snapshot is not None:
+                snapshot_path = args.snapshot
+                snapshot = storage.load_snapshot(snapshot_path)
+            else:
+                snapshot_path, snapshot = storage.load_latest_snapshot()
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        fee_schedule = FeeSchedule(default_taker_fee=Decimal(str(args.fee_rate)))
+        engine = CrossExchangeArbitrageEngine(
+            fee_schedule=fee_schedule,
+            validator=MarketDataValidator(max_age_seconds=settings.MAX_MARKET_DATA_AGE_SECONDS),
+            min_profit_percent=settings.MIN_PROFIT_PERCENT,
+            min_net_profit=Decimal(str(args.min_net_profit)),
+            max_timestamp_skew_seconds=args.max_timestamp_skew,
+            logger=logger,
+        )
+        opportunities = engine.scan_snapshot(
+            snapshot,
+            quote_amount=Decimal(str(args.investment)),
+        )
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        report_path = _save_json_atomic(
+            args.output_dir / f"cross_exchange_{stamp}.json",
+            {
+                "snapshot_path": str(snapshot_path),
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "opportunities_evaluated": len(opportunities),
+                "mathematically_profitable": sum(
+                    1 for o in opportunities if o.is_mathematically_profitable
+                ),
+                "execution_eligible": sum(
+                    1 for o in opportunities if o.execution_eligibility == "eligible"
+                ),
+                "unverified": sum(
+                    1 for o in opportunities if o.execution_eligibility == "unverified"
+                ),
+                "rejected": sum(
+                    1 for o in opportunities if o.execution_eligibility == "rejected"
+                ),
+                "opportunities": [o.model_dump(mode="json") for o in opportunities],
+            },
+        )
+
+        print(f"Snapshot loaded       : {snapshot_path}")
+        print(f"Report saved          : {report_path}")
+        print(f"Directions evaluated  : {len(opportunities)}")
+        print(
+            "Mathematically profit : "
+            f"{sum(1 for o in opportunities if o.is_mathematically_profitable)}"
+        )
+        print(
+            "Execution eligible    : "
+            f"{sum(1 for o in opportunities if o.execution_eligibility == 'eligible')}"
+        )
+        print(
+            "Unverified            : "
+            f"{sum(1 for o in opportunities if o.execution_eligibility == 'unverified')}"
+        )
+        print(
+            "Rejected              : "
+            f"{sum(1 for o in opportunities if o.execution_eligibility == 'rejected')}"
+        )
+        print(f"Default taker fee/leg : {args.fee_rate}")
+        print(f"Min profit (%)        : {settings.MIN_PROFIT_PERCENT}")
+        print(f"Min net profit        : {args.min_net_profit}")
+        print("-" * 72)
+        if not opportunities:
+            print("No common spot symbols found across exchanges in snapshot.")
+            return 0
+        for opp in opportunities:
+            math_status = "MATH_PROFIT" if opp.is_mathematically_profitable else "NOT_PROFITABLE"
+            net_ret = (
+                f"{opp.net_return_percent:.4f}%"
+                if opp.net_return_percent is not None
+                else "N/A"
+            )
+            net_prof = (
+                f"{opp.net_profit:.6f} {opp.quote_currency}"
+                if opp.net_profit is not None
+                else "N/A"
+            )
+            print(
+                f"[{opp.execution_eligibility.upper()}] [{math_status}] "
+                f"{opp.symbol} | buy={opp.buy_exchange} -> sell={opp.sell_exchange} | "
+                f"net={net_prof} ({net_ret}) | freshness={opp.data_freshness_status} | "
+                f"constraints={opp.constraints_status} | capital={opp.capital_availability_status}"
             )
             for reason in opp.rejection_reasons:
                 print(f"    reason: {reason}")

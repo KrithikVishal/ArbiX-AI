@@ -2,7 +2,7 @@
 
 Cryptocurrency arbitrage research and **paper-trading only** platform built with Python, Pydantic, CCXT, SQLite, Streamlit, and Pytest.
 
-> **Milestones 1–3.3 Complete** — Foundation, public market-data collector, triangular arbitrage detection engine, per-evaluation liquidity consumption ledger (with independent gross-reference ledger), exact symbol identity validation, depth-aware residual valuation, explicit CCXT-compatible precision modes, separated execution eligibility statuses, and positive spot-market metadata filtering. Cross-exchange arbitrage, paper execution engine, wallets, dashboard UI, AI analyst, and historical replay remain deferred to later milestones.
+> **Milestones 1–4.0 Complete** — Foundation, public market-data collector, triangular arbitrage detection engine (with liquidity ledger, symbol validation, depth-aware and fee-aware residual valuation), and two-exchange spot cross-exchange arbitrage detection engine. Live trading, wallets, transfers, paper execution engine, dashboard UI, AI analyst, and historical replay remain deferred to later milestones.
 
 ---
 
@@ -161,6 +161,12 @@ python run.py --collect --exchanges binance --symbols BTC/USDT ETH/BTC ETH/USDT
 python run.py --scan-triangular --start-asset USDT --investment 1000 --fee-rate 0.001
 ```
 
+### Scan latest stored snapshot for cross-exchange spot arbitrage
+```powershell
+python run.py --scan-cross-exchange --investment 9000 --fee-rate 0.001 --min-net-profit 0
+```
+Reports are saved atomically under `data/scans/cross_exchange_*.json`. Works fully offline with stored or synthetic snapshots (`--snapshot path\to\snapshot.json`).
+
 ### Run offline unit tests (default)
 ```powershell
 pytest -v
@@ -174,8 +180,24 @@ pytest -m integration -v
 
 ---
 
+## Cross-Exchange Arbitrage (Milestone 4.0)
+
+- **Module:** `app/strategies/cross_exchange.py` (independent of the triangular strategy).
+- **Model:** `CrossExchangeOpportunity` in `app/strategies/opportunity.py`.
+- **Both directions evaluated:** For every common spot `BASE/QUOTE` symbol across distinct pairs of exchanges, evaluates both `Buy A / Sell B` and `Buy B / Sell A` using independent `_LiquidityLedger` instances (never mutating input snapshots and never sharing state across directions or opportunities).
+- **Fee methodology:** Independent per-exchange taker fees from `FeeSchedule` applied via `apply_output_fee()`:
+  - Buy leg deducts the buy exchange's taker fee from the **base** output (`net_base_quantity`).
+  - Sell leg sells only `net_base_quantity` and deducts the sell exchange's taker fee from the **quote** output (`net_quote_proceeds`).
+  - Zero-fee reference profit (`gross_profit`) and `total_fees_quote` use separate independent ledgers.
+- **Pre-funded inventory assumption:** Transfers between exchanges are **not** instantaneous due to withdrawal processing, blockchain confirmations, and network fees. This milestone assumes pre-funded inventory on both exchanges (quote currency on `buy_exchange`, base currency on `sell_exchange`) and explicitly reports `required_quote_balance` and `required_base_balance`. Without supplied balance metadata, `capital_availability_status` is `"unverified"` and `execution_eligibility` is never `"eligible"`.
+- **Ranking:** Ranked by execution eligibility, mathematical profitability, and **net return percentage** (never by gross price spread).
+
+---
+
 ## Known Limitations
 
-- Automatic fetching of exchange market constraints (`min_amount`, `min_cost`, `amount_precision`, `price_precision`) from CCXT into snapshots is not yet implemented; without supplied metadata, profitable cycles are explicitly reported as `unverified` (`constraints_status="unavailable"`).
+- Automatic fetching of exchange market constraints (`min_amount`, `min_cost`, `amount_precision`, `price_precision`) from CCXT into snapshots is not yet implemented; without supplied metadata, profitable opportunities are explicitly reported as `unverified` (`constraints_status="unavailable"`).
+- Pre-funded exchange balances are not tracked yet (paper-trading engine deferred to a later milestone); cross-exchange scans without supplied balances report `capital_availability_status="unverified"`.
+- Currency conversion between different quote currencies (e.g., `BTC/USDT` vs `BTC/USD`) and 3+ exchange routes are out of scope.
 - Synthetic test data validates math and rejection logic only — it does **not** prove real-world arbitrage profitability.
 - Exchange connectivity from India must be verified independently for each exchange.

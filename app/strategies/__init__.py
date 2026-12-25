@@ -1,9 +1,13 @@
-"""Triangular arbitrage strategy models, cycle discovery, and evaluation."""
+"""Arbitrage strategy models, cycle discovery, and evaluation engines."""
 
+from app.strategies.cross_exchange import CrossExchangeArbitrageEngine
 from app.strategies.cycle_finder import TriangularCycle, TriangularLeg, find_triangular_cycles
 from app.strategies.opportunity import (
+    CapitalAvailabilityStatus,
     ConstraintCheckStatus,
     ConversionLegResult,
+    CrossExchangeOpportunity,
+    DataFreshnessStatus,
     ExecutionEligibility,
     MarketConstraints,
     PrecisionMode,
@@ -18,9 +22,13 @@ from app.strategies.triangular import (
 )
 
 __all__ = [
+    "CapitalAvailabilityStatus",
     "ConstraintCheckStatus",
     "ConversionError",
     "ConversionLegResult",
+    "CrossExchangeArbitrageEngine",
+    "CrossExchangeOpportunity",
+    "DataFreshnessStatus",
     "ExecutionEligibility",
     "MarketConstraints",
     "PrecisionMode",

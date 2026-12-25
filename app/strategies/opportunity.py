@@ -21,6 +21,8 @@ ConstraintCheckStatus = Literal["passed", "failed", "unavailable"]
 ExecutionEligibility = Literal["eligible", "unverified", "rejected"]
 PrecisionMode = Literal["decimal_places", "tick_size"]
 ValuationStatus = Literal["complete", "partial", "unavailable"]
+CapitalAvailabilityStatus = Literal["available", "insufficient", "unverified"]
+DataFreshnessStatus = Literal["fresh", "stale", "future", "invalid", "skewed"]
 
 _SUPPORTED_PRECISION_MODES = frozenset({"decimal_places", "tick_size"})
 
@@ -238,5 +240,70 @@ class TriangularOpportunity(BaseModel):
     is_mathematically_profitable: bool = False
     is_profitable: bool = False
     constraints_status: ConstraintCheckStatus = "unavailable"
+    execution_eligibility: ExecutionEligibility = "rejected"
+    rejection_reasons: tuple[str, ...] = Field(default_factory=tuple)
+
+
+class CrossExchangeOpportunity(BaseModel):
+    """Complete evaluation record for a single two-exchange spot arbitrage direction.
+
+    Assumes pre-funded inventory on both exchanges:
+    - Quote currency must already be available on ``buy_exchange``.
+    - Base currency must already be available on ``sell_exchange``.
+    No automatic transfers, blockchain delays, or withdrawals are assumed.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    symbol: str
+    base_currency: str
+    quote_currency: str
+    buy_exchange: str
+    sell_exchange: str
+    requested_quote_amount: Decimal
+    buy_avg_price: Decimal | None = None
+    sell_avg_price: Decimal | None = None
+    gross_base_quantity: Decimal | None = None
+    net_base_quantity: Decimal | None = None
+    sell_base_quantity: Decimal | None = None
+    quote_amount_spent: Decimal | None = None
+    gross_quote_proceeds: Decimal | None = None
+    net_quote_proceeds: Decimal | None = None
+    buy_fee: Decimal | None = None
+    buy_fee_asset: str | None = None
+    sell_fee: Decimal | None = None
+    sell_fee_asset: str | None = None
+    buy_fee_rate: Decimal | None = None
+    sell_fee_rate: Decimal | None = None
+    total_fees_quote: Decimal | None = Field(
+        default=None,
+        description="Total fee drag expressed in quote_currency from the zero-fee reference simulation.",
+    )
+    residual_quote_on_buy_exchange: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    residual_base_on_buy_exchange: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    gross_profit: Decimal | None = Field(
+        default=None,
+        description="Zero-fee reference profit in quote_currency (independent ledger).",
+    )
+    net_profit: Decimal | None = None
+    net_return_percent: Decimal | None = None
+    required_quote_balance: Decimal | None = Field(
+        default=None,
+        description="Pre-funded quote balance required on buy_exchange.",
+    )
+    required_base_balance: Decimal | None = Field(
+        default=None,
+        description="Pre-funded base balance required on sell_exchange.",
+    )
+    buy_levels_consumed: int = Field(default=0, ge=0)
+    sell_levels_consumed: int = Field(default=0, ge=0)
+    order_book_timestamps: tuple[datetime, ...] = Field(default_factory=tuple)
+    detection_timestamp: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+    data_freshness_status: DataFreshnessStatus = "invalid"
+    constraints_status: ConstraintCheckStatus = "unavailable"
+    capital_availability_status: CapitalAvailabilityStatus = "unverified"
+    is_mathematically_profitable: bool = False
     execution_eligibility: ExecutionEligibility = "rejected"
     rejection_reasons: tuple[str, ...] = Field(default_factory=tuple)
