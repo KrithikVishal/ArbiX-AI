@@ -247,7 +247,25 @@ pytest -m integration -v
 - **Partial-fill behavior:** Controlled by `PaperTradingConfig.allow_partial_fills`. When `True`, available liquidity fills partially (`partially_filled`) or completely (`filled`); zero liquidity rejects (`rejected`). When `False`, insufficient liquidity rejects the order without consuming any liquidity.
 - **Fee conventions (`ExecutionFeeCalculator`):** Supports `fee_mode="exchange_configured"` (via `FeeSchedule`) and `fee_mode="fixed_rate"` (via explicit `fixed_fee_rate`). Never falls back to zero fees when missing or invalid. Applied exactly once per fill in the output asset (`BASE` for spot buys, `QUOTE` for spot sells).
 - **Slippage convention:** Supports `slippage_mode="order_book_only"` and `slippage_mode="fixed_adverse_slippage"` (applied once adversely: buys higher, sells lower; prices must remain finite and positive). Slippage percentage is measured against top-of-book executable price (best ask for buys, best bid for sells) using volume-weighted average execution price (VWAP). Exceeding `max_execution_slippage_percent` rejects the order without consuming liquidity.
-- **Scope boundary (Milestone 6.2+ deferred):** Milestone 6.1 simulates execution only — no starting-balance allocation, asset inventory accounting, position tracking, realized P&L, portfolio balance mutation, or database persistence is implemented yet.
+- **Scope boundary (Milestone 6.1):** `OrderBookMatcher` simulates execution only and never mutates portfolio balances.
+
+---
+
+## Portfolio Balance & Position Accounting (Milestone 6.2)
+
+- **Module:** `app/trading/portfolio.py` (`PortfolioBalance`, `PortfolioLedgerEntry`, `Position`, `PortfolioState`, `PortfolioReconciliationReport`, `PortfolioSummary`, `PortfolioLedger`).
+- **Exchange-specific isolation:** Initial balances are allocated explicitly per `(exchange_id, currency)` with duplicate normalized identifier detection. Funds are never silently duplicated across exchanges or assumed transferable.
+- **Reservation behavior:**
+  - Spot buy orders reserve `requested_quantity * estimated_price * (1 + slippage_buffer_percent / 100)` in `QUOTE` on `order.exchange_id`.
+  - Spot sell orders reserve `requested_quantity` in `BASE` on `order.exchange_id`.
+  - Insufficient available balance or duplicate reservation raises `ExecutionValidationError`; unused reservations are released after completion or failure.
+- **Settlement formulas (exact `Decimal`):**
+  - **Buy fill (`BASE/QUOTE`):** debit `QUOTE` by `filled_quantity * fill_price`, credit `BASE` by `filled_quantity`, debit `BASE` fee by `fee_amount`.
+  - **Sell fill (`BASE/QUOTE`):** debit `BASE` by `filled_quantity`, credit `QUOTE` by `filled_quantity * fill_price`, debit `QUOTE` fee by `fee_amount`.
+  - Multi-leg executions validate and apply changes on a working copy and commit atomically; any failure leaves prior balances, positions, and ledger entries untouched.
+- **Average-cost P&L:** Positions are tracked independently per `(exchange_id, symbol)`. Realized P&L is computed in `quote_currency` when a long position is reduced or closed (`net_proceeds - closed_qty * average_entry_price`). Unrealized P&L uses fresh best-bid executable prices and rejects missing or stale valuation books (never treats missing prices as zero). Incomparable currencies are never summed into one arbitrary total.
+- **Reconciliation:** `PortfolioLedger.reconcile()` replays all ledger entries from zero and verifies exact equality with current `(total, available, reserved)`, `total == available + reserved`, no negative balances, no duplicate ledger IDs, and no duplicate fill settlements.
+- **Offline-only scope:** No database persistence, live trading, wallets, deposits, withdrawals, transfers, dashboard, or AI integration.
 
 ---
 

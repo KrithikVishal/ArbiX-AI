@@ -34,6 +34,7 @@ from app.trading.exceptions import (
 from app.trading.fees import ExecutionFeeCalculator, parse_spot_symbol
 from app.trading.matcher import LiquidityLedger, OrderBookMatcher
 from app.trading.models import ExecutionSummary, PaperExecution, PaperFill, PaperOrder
+from app.trading.portfolio import PortfolioLedger, PortfolioState, PortfolioSummary
 
 RiskDecisionInput = Union[
     RiskAssessment,
@@ -159,6 +160,7 @@ class PaperTradingEngine:
         *,
         market_snapshot: OrderBookInput | None = None,
         portfolio_account: object | None = None,
+        portfolio_ledger: PortfolioLedger | None = None,
         fee_schedule: FeeSchedule | None = None,
         fixed_fee_rate: Decimal | None = None,
         fixed_adverse_slippage_percent: Decimal | None = None,
@@ -172,6 +174,10 @@ class PaperTradingEngine:
                 "Paper trading is disabled. Set PaperTradingConfig(enabled=True, "
                 "starting_balance=...) explicitly to initialize the engine."
             )
+        if portfolio_ledger is not None and not isinstance(portfolio_ledger, PortfolioLedger):
+            raise InvalidExecutionRequestError(
+                f"portfolio_ledger must be a PortfolioLedger instance, got {type(portfolio_ledger).__name__}."
+            )
 
         approved_assessment = _extract_approved_assessment(risk_decision)
 
@@ -180,6 +186,7 @@ class PaperTradingEngine:
         self._risk_assessment = approved_assessment
         self._market_snapshot = market_snapshot
         self._portfolio_account = portfolio_account
+        self._portfolio_ledger = portfolio_ledger
         self._fee_schedule = fee_schedule
         self._fixed_fee_rate = (
             fixed_fee_rate if fixed_fee_rate is not None else config.fixed_fee_rate
@@ -212,8 +219,13 @@ class PaperTradingEngine:
 
     @property
     def portfolio_account(self) -> object | None:
-        """Optional future dependency for paper portfolio accounting (Milestone 6.2)."""
+        """Optional legacy placeholder property."""
         return self._portfolio_account
+
+    @property
+    def portfolio_ledger(self) -> PortfolioLedger | None:
+        """Optional PortfolioLedger for reservation, settlement, P&L, and reconciliation."""
+        return self._portfolio_ledger
 
     def _build_matcher(self) -> OrderBookMatcher:
         fee_calc = ExecutionFeeCalculator(
@@ -438,9 +450,61 @@ class PaperTradingEngine:
         validator = MarketDataValidator(
             max_age_seconds=self._config.max_order_book_age_seconds
         )
-        # Fresh, isolated ledger per execute() call.
+        # Fresh, isolated liquidity ledger per execute() call.
         ledger = LiquidityLedger(books, validator=validator, now=exec_ts)
-        matcher = self._build_matcher()
+        fee_calc = ExecutionFeeCalculator(
+            self._config.fee_mode,
+            fee_schedule=self._fee_schedule,
+            fixed_fee_rate=self._fixed_fee_rate,
+        )
+        matcher = OrderBookMatcher(
+            self._config,
+            fee_calc,
+            fixed_adverse_slippage_percent=self._fixed_adverse_slippage_percent,
+        )
+
+        exec_id = (
+            execution_id.strip()
+            if isinstance(execution_id, str) and execution_id.strip()
+            else f"exec-{request.opportunity_id}"
+        )
+
+        active_portfolio = self._portfolio_ledger
+        reserved_order_ids: list[str] = []
+        if active_portfolio is not None:
+            slippage_buffer = self._config.max_execution_slippage_percent
+            try:
+                for order in target_orders:
+                    if not ledger.has_book(order.exchange_id, order.symbol):
+                        raise ExecutionValidationError(
+                            f"MISSING_ORDER_BOOK: no snapshot for {order.exchange_id} {order.symbol}."
+                        )
+                    side_levels = ledger.get_side_snapshot(
+                        order.exchange_id, order.symbol, order.side
+                    )
+                    exec_levels = [lvl for lvl in side_levels if lvl[1] > Decimal("0")]
+                    if not exec_levels:
+                        raise ExecutionValidationError(
+                            f"INSUFFICIENT_LIQUIDITY: no remaining {order.side} liquidity for "
+                            f"{order.exchange_id} {order.symbol}."
+                        )
+                    est_price = exec_levels[0][0]
+                    fee_rate = fee_calc.resolve_fee_rate(order.exchange_id)
+                    active_portfolio.reserve_for_order(
+                        order,
+                        estimated_price=est_price,
+                        fee_rate=fee_rate,
+                        slippage_buffer_percent=slippage_buffer,
+                        execution_id=exec_id,
+                        timestamp=exec_ts,
+                    )
+                    reserved_order_ids.append(order.order_id)
+            except Exception:
+                for rid in reserved_order_ids:
+                    active_portfolio.release_reservation(
+                        rid, execution_id=exec_id, timestamp=exec_ts
+                    )
+                raise
 
         resulting_orders: list[PaperOrder] = []
         all_fills: list[PaperFill] = []
@@ -484,12 +548,7 @@ class PaperTradingEngine:
                 else ("EXECUTION_INCOMPLETE",)
             )
 
-        exec_id = (
-            execution_id.strip()
-            if isinstance(execution_id, str) and execution_id.strip()
-            else f"exec-{request.opportunity_id}"
-        )
-        return PaperExecution(
+        execution = PaperExecution(
             execution_id=exec_id,
             opportunity_id=request.opportunity_id,
             risk_assessment=assessment,
@@ -499,6 +558,58 @@ class PaperTradingEngine:
             started_at=request.requested_at,
             completed_at=completed_at,
             failure_reasons=exec_failures,
+        )
+
+        if active_portfolio is not None:
+            try:
+                active_portfolio.settle_execution(execution, timestamp=exec_ts)
+            except Exception:
+                for rid in reserved_order_ids:
+                    active_portfolio.release_reservation(
+                        rid, execution_id=exec_id, timestamp=exec_ts
+                    )
+                raise
+
+        return execution
+
+    def execute_with_portfolio(
+        self,
+        request: PaperExecutionRequest,
+        *,
+        order_books: OrderBookInput | None = None,
+        orders: Sequence[PaperOrder] | None = None,
+        execution_id: str | None = None,
+        executed_at: datetime | None = None,
+    ) -> tuple[PaperExecution, PortfolioState]:
+        """Execute an approved request and return ``(execution, updated_portfolio_state)``."""
+        if self._portfolio_ledger is None:
+            raise InvalidExecutionRequestError(
+                "execute_with_portfolio requires a PortfolioLedger on PaperTradingEngine."
+            )
+        execution = self.execute(
+            request,
+            order_books=order_books,
+            orders=orders,
+            execution_id=execution_id,
+            executed_at=executed_at,
+        )
+        return execution, self._portfolio_ledger.snapshot(now=execution.completed_at or execution.started_at)
+
+    def get_portfolio_summary(
+        self,
+        *,
+        valuation_books: Sequence[OrderBookSnapshot] | None = None,
+        now: datetime | None = None,
+    ) -> PortfolioSummary:
+        """Return a deeply immutable ``PortfolioSummary`` for the attached ledger."""
+        if self._portfolio_ledger is None:
+            raise InvalidExecutionRequestError(
+                "get_portfolio_summary requires a PortfolioLedger on PaperTradingEngine."
+            )
+        return self._portfolio_ledger.summarize(
+            valuation_books=valuation_books,
+            max_age_seconds=self._config.max_order_book_age_seconds,
+            now=now,
         )
 
     def summarize(self, executions: Sequence[PaperExecution]) -> ExecutionSummary:
