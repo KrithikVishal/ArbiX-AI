@@ -2,7 +2,7 @@
 
 Cryptocurrency arbitrage research and **paper-trading only** platform built with Python, Pydantic, CCXT, SQLite, Streamlit, and Pytest.
 
-> **Milestones 1–4.0 Complete** — Foundation, public market-data collector, triangular arbitrage detection engine (with liquidity ledger, symbol validation, depth-aware and fee-aware residual valuation), and two-exchange spot cross-exchange arbitrage detection engine. Live trading, wallets, transfers, paper execution engine, dashboard UI, AI analyst, and historical replay remain deferred to later milestones.
+> **Milestones 1–5.0 Complete** — Foundation, public market-data collector, triangular arbitrage detection engine, two-exchange spot cross-exchange arbitrage detection engine, and deterministic pre-trade risk policy/evaluator. Live trading, wallets, transfers, paper execution engine, database persistence, dashboard UI, AI analyst, and historical replay remain deferred to later milestones.
 
 ---
 
@@ -194,6 +194,21 @@ pytest -m integration -v
   - `gross_to_net_execution_delta_quote = gross_profit - net_profit` (measured against the independent zero-fee reference simulation; includes both fees and depth/quantity differences).
 - **Pre-funded inventory & capital validation:** Assumes pre-funded inventory on both exchanges (quote on `buy_exchange`, base on `sell_exchange`). Transfers are **not** assumed instantaneous. Missing balances report `"unverified"`; malformed, negative, `NaN`, or `Infinity` balances report `"unverified"` with `INVALID_CAPITAL_BALANCE` and never crash or approve eligibility.
 - **Ranking:** Ranked by execution eligibility, mathematical profitability, and **net return percentage** (never by gross price spread).
+
+---
+
+## Risk Policy & Pre-Trade Evaluator (Milestone 5.0)
+
+- **Modules:** `app/risk/policy.py` (`RiskPolicy`), `app/risk/models.py` (`RiskContext`, `RiskAssessment`), `app/risk/engine.py` (`RiskEngine`).
+- **Deterministic & stateless:** Evaluates `TriangularOpportunity` and `CrossExchangeOpportunity` without mutating inputs, placing orders, managing balances, or using AI.
+- **Explicit Decimal limits (no permissive defaults):** `currency`, `max_trade_notional`, `max_daily_loss`, `max_open_exposure`, `min_net_profit`, and `min_net_return_percent`. Negative, `NaN`, `Infinity`, and out-of-range percentage inputs are rejected.
+- **Boundary rules:**
+  - `notional <= max_trade_notional` (inclusive upper bound)
+  - `open_exposure + notional <= max_open_exposure` (inclusive upper bound)
+  - `daily_pnl <= -max_daily_loss` (hard stop; rejects at or beyond limit)
+  - `net_profit >= min_net_profit` (inclusive lower bound)
+  - `net_return_percent >= min_net_return_percent` (inclusive lower bound)
+- **Strict rejection:** Collects all simultaneous violations, never treats missing values as zero, and requires `is_mathematically_profitable == True` and `execution_eligibility == "eligible"`.
 
 ---
 
