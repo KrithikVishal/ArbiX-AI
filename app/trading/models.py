@@ -482,7 +482,11 @@ class PaperExecution(BaseModel):
 
     @property
     def has_residual_exposure(self) -> bool:
-        """Return True if any fill executed while the execution did not fully complete."""
+        """Conservative flag indicating that at least one fill occurred in an incomplete execution.
+
+        This is a boolean indicator of potential unhedged exposure, NOT a numeric
+        or mark-to-market exposure calculation.
+        """
         return bool(self.fills) and self.status != "completed"
 
     @property

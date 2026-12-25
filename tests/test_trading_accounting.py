@@ -718,3 +718,117 @@ class TestMilestone621AccountingIntegrity:
         assert state.balances["kraken:BTC"].reserved == Decimal("0")
         assert portfolio.reconcile(checked_at=ts).is_reconciled is True
 
+    def test_multi_leg_distinct_partial_fills_settled_once_and_reconciled(self) -> None:
+        ts = _now()
+        evaluated = TestEnginePortfolioIntegration()._cross_eval()
+        # Cross-exchange opportunity requests:
+        #   leg 1 (buy binance BTC/USDT):  0.01 BTC
+        #   leg 2 (sell kraken BTC/USDT):  0.00999 BTC
+        # Order books only supply:
+        #   binance ask: 0.006 BTC (partial fill #1)
+        #   kraken bid:  0.004 BTC (partial fill #2)
+        portfolio = PortfolioLedger(
+            "p-multi-part",
+            {
+                "binance": {"USDT": Decimal("1000")},
+                "kraken": {"BTC": Decimal("0.02")},
+            },
+            created_at=ts,
+        )
+        books = [
+            OrderBookSnapshot(
+                exchange="binance",
+                symbol="BTC/USDT",
+                bids=(OrderBookLevel(price=Decimal("59900"), quantity=Decimal("1")),),
+                asks=(OrderBookLevel(price=Decimal("60000"), quantity=Decimal("0.006")),),
+                timestamp=ts,
+            ),
+            OrderBookSnapshot(
+                exchange="kraken",
+                symbol="BTC/USDT",
+                bids=(OrderBookLevel(price=Decimal("61500"), quantity=Decimal("0.004")),),
+                asks=(OrderBookLevel(price=Decimal("61600"), quantity=Decimal("1")),),
+                timestamp=ts,
+            ),
+        ]
+        cfg = PaperTradingConfig(
+            enabled=True,
+            starting_balance=Decimal("1000"),
+            base_currency="USDT",
+            fee_mode="exchange_configured",
+            max_execution_slippage_percent=Decimal("1.0"),
+            allow_partial_fills=True,
+        )
+        schedule = FeeSchedule(
+            exchange_taker_fees={"binance": Decimal("0.001"), "kraken": Decimal("0.002")}
+        )
+        engine = PaperTradingEngine(
+            cfg,
+            evaluated,
+            market_snapshot=books,
+            portfolio_ledger=portfolio,
+            fee_schedule=schedule,
+        )
+        req = PaperExecutionRequest(
+            opportunity_id="eng-mpart-1",
+            risk_decision=evaluated,
+            requested_at=ts,
+        )
+
+        execution, state = engine.execute_with_portfolio(req, executed_at=ts)
+
+        # Execution status & conservative exposure flag
+        assert execution.status == "partially_executed"
+        assert execution.execution_outcome == "partial_with_exposure"
+        assert execution.execution_outcome != "completed"
+        assert execution.has_residual_exposure is True
+
+        # Distinct requested and filled quantities; no unfilled quantities fabricated
+        buy_order, sell_order = execution.orders
+        assert buy_order.status == "partially_filled"
+        assert sell_order.status == "partially_filled"
+        assert buy_order.requested_quantity == Decimal("0.01")
+        assert sell_order.requested_quantity == Decimal("0.00999")
+        assert len(execution.fills) == 2
+
+        buy_fill, sell_fill = execution.fills
+        assert buy_fill.filled_quantity == Decimal("0.006")
+        assert sell_fill.filled_quantity == Decimal("0.004")
+
+        # Each fill settled exactly once (re-settling must raise)
+        trade_debit_fills = [
+            e.fill_id for e in portfolio.entries if e.entry_type == "trade_debit"
+        ]
+        assert trade_debit_fills == [buy_fill.fill_id, sell_fill.fill_id]
+        with pytest.raises(ExecutionValidationError, match="DUPLICATE_FILL_SETTLEMENT"):
+            portfolio.settle_execution(execution, timestamp=ts)
+
+        # Balances reflect actual fills only; unused reservations released
+        expected_buy_fee = Decimal("0.006") * Decimal("0.001")  # 0.000006 BTC
+        expected_sell_notional = Decimal("0.004") * Decimal("61500")  # 246 USDT
+        expected_sell_fee = expected_sell_notional * Decimal("0.002")  # 0.492 USDT
+
+        assert state.balances["binance:USDT"].total == Decimal("1000") - Decimal("360")
+        assert state.balances["binance:BTC"].total == Decimal("0.006") - expected_buy_fee
+        assert state.balances["kraken:BTC"].total == Decimal("0.02") - Decimal("0.004")
+        assert state.balances["kraken:USDT"].total == expected_sell_notional - expected_sell_fee
+
+        for bal in state.balances.values():
+            assert bal.total >= Decimal("0")
+            assert bal.available >= Decimal("0")
+            assert bal.reserved == Decimal("0")
+            assert bal.total == bal.available + bal.reserved
+
+        # Positions reflect actual fills (Kraken sell is untracked initial inventory)
+        assert portfolio.positions["binance:BTC/USDT"].quantity == Decimal("0.006") - expected_buy_fee
+        assert portfolio.positions["binance:BTC/USDT"].cost_basis == Decimal("360")
+        assert portfolio.positions["kraken:BTC/USDT"].quantity == Decimal("0")
+        assert portfolio.positions["kraken:BTC/USDT"].untracked_sold_quantity == Decimal("0.004")
+        assert portfolio.positions["kraken:BTC/USDT"].realized_pnl == Decimal("0")
+
+        # Reconciliation succeeds
+        report = portfolio.reconcile(checked_at=ts)
+        assert report.is_reconciled is True
+        assert report.issues == ()
+
+
