@@ -275,9 +275,20 @@ class CrossExchangeOpportunity(BaseModel):
     sell_fee_asset: str | None = None
     buy_fee_rate: Decimal | None = None
     sell_fee_rate: Decimal | None = None
+    buy_fee_quote_equivalent: Decimal | None = Field(
+        default=None,
+        description="Buy fee converted to quote_currency using effective buy_avg_price (buy_fee * buy_avg_price).",
+    )
     total_fees_quote: Decimal | None = Field(
         default=None,
-        description="Total fee drag expressed in quote_currency from the zero-fee reference simulation.",
+        description="Actual total fees in quote_currency: buy_fee_quote_equivalent + sell_fee.",
+    )
+    gross_to_net_execution_delta_quote: Decimal | None = Field(
+        default=None,
+        description=(
+            "Difference between zero-fee reference profit and fee-inclusive net profit "
+            "(gross_profit - net_profit); includes both fees and depth/quantity effects."
+        ),
     )
     residual_quote_on_buy_exchange: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
     residual_base_on_buy_exchange: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))

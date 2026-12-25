@@ -1,14 +1,15 @@
-"""ArbiX AI — Entry point (Milestones 1–4.0).
+"""ArbiX AI — Entry point (Milestones 1–4.1).
 
 Modes:
 - Default: validate configuration and display the active paper-trading setup.
 - ``--collect``: run a single public market-data collection cycle and save
-  the validated snapshot locally under ``data/snapshots/``.
+  the validated snapshot locally under ``data/snapshots/``. When collecting
+  from two or more exchanges, positive spot-market verification is enforced.
 - ``--scan-triangular``: load a stored snapshot, discover triangular cycles,
   evaluate profitability, and print a structured report.
 - ``--scan-cross-exchange``: load a stored snapshot, evaluate both directions
-  for common spot pairs across pairs of exchanges, save results atomically
-  under ``data/scans/``, and print a ranked report.
+  for positively verified common spot pairs across pairs of exchanges, save
+  results atomically under ``data/scans/``, and print a ranked report.
 
 No real trading, execution engine, wallets, dashboard, or AI features are
 implemented yet.
@@ -22,7 +23,7 @@ import os
 import sys
 import tempfile
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Sequence
 
@@ -59,6 +60,52 @@ def _save_json_atomic(target_path: Path, payload: object) -> Path:
     return target_path
 
 
+def _parse_fee_decimal(raw_rate: str, label: str) -> Decimal:
+    try:
+        rate = Decimal(raw_rate.strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Invalid {label} '{raw_rate}': must be a decimal number.") from exc
+    if not rate.is_finite():
+        raise ValueError(f"Invalid {label} '{raw_rate}': must be finite.")
+    if rate < Decimal("0") or rate >= Decimal("1"):
+        raise ValueError(f"Invalid {label} '{raw_rate}': must be in range [0, 1).")
+    return rate
+
+
+def _parse_exchange_fees(entries: Sequence[str]) -> dict[str, Decimal]:
+    """Parse repeatable ``--exchange-fee EXCHANGE=RATE`` CLI entries."""
+    parsed: dict[str, Decimal] = {}
+    for entry in entries:
+        if "=" not in entry:
+            raise ValueError(
+                f"Malformed --exchange-fee entry '{entry}'. Expected EXCHANGE=RATE (e.g., binance=0.001)."
+            )
+        raw_ex, raw_rate = entry.split("=", 1)
+        ex = raw_ex.strip().lower()
+        if not ex:
+            raise ValueError(f"Empty exchange name in --exchange-fee entry '{entry}'.")
+        if ex in parsed:
+            raise ValueError(f"Duplicate --exchange-fee definition for exchange '{ex}'.")
+        parsed[ex] = _parse_fee_decimal(raw_rate, f"fee rate for '{ex}'")
+    return parsed
+
+
+def _build_fee_schedule(
+    exchange_fee_entries: Sequence[str],
+    fallback_fee_rate: str | None,
+) -> FeeSchedule:
+    exchange_fees = _parse_exchange_fees(exchange_fee_entries)
+    default_fee = (
+        _parse_fee_decimal(fallback_fee_rate, "fallback --fee-rate")
+        if fallback_fee_rate is not None
+        else None
+    )
+    return FeeSchedule(
+        exchange_taker_fees=exchange_fees,
+        default_taker_fee=default_fee,
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="ArbiX AI (paper trading only)")
     parser.add_argument(
@@ -93,9 +140,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Initial quote/start-asset investment amount for scans (default: 100).",
     )
     parser.add_argument(
+        "--exchange-fee",
+        action="append",
+        default=[],
+        metavar="EXCHANGE=RATE",
+        help="Per-exchange taker fee fraction (repeatable, e.g. --exchange-fee binance=0.001).",
+    )
+    parser.add_argument(
         "--fee-rate",
-        default="0.001",
-        help="Default taker fee fraction per leg for CLI scans (default: 0.001 = 0.10%%).",
+        default=None,
+        help=(
+            "Optional explicit fallback taker fee fraction per leg for exchanges "
+            "without --exchange-fee (e.g., 0.001 = 0.10%%)."
+        ),
     )
     parser.add_argument(
         "--min-net-profit",
@@ -131,7 +188,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--discover-markets",
         action="store_true",
-        help="Load exchange spot markets once to skip unsupported symbols per exchange.",
+        help="Load exchange spot markets once to verify and skip unsupported symbols per exchange.",
     )
     parser.add_argument(
         "--snapshot-dir",
@@ -173,6 +230,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             selected_symbols = DEFAULT_SYMBOLS
 
+        is_multi_exchange = len({e.strip().lower() for e in args.exchanges}) >= 2
+        discover = args.discover_markets or is_multi_exchange
+        require_spot = is_multi_exchange or args.discover_markets
+
         logger = configure_logging(log_file=args.log_file)
         collector = MarketDataCollector.from_settings(
             settings,
@@ -181,7 +242,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             symbols=selected_symbols,
             order_book_limit=args.order_book_limit,
             filter_by_exchange_markets=True,
-            discover_markets=args.discover_markets,
+            discover_markets=discover,
+            require_spot_verification=require_spot,
             logger=logger,
         )
         try:
@@ -194,12 +256,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         print(f"Snapshot saved        : {saved_path}")
         print(f"Symbols requested     : {', '.join(selected_symbols)}")
+        print(f"Spot verified         : {bool(snapshot.verified_spot_markets)}")
         print(f"Valid tickers         : {len(snapshot.tickers)}")
         print(f"Valid order books     : {len(snapshot.order_books)}")
         print(f"Errors recorded       : {len(snapshot.errors)}")
         return 0
 
     if args.scan_triangular:
+        try:
+            fee_schedule = _build_fee_schedule(args.exchange_fee, args.fee_rate)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
         logger = configure_logging(log_file=args.log_file)
         storage = SnapshotStorage(args.snapshot_dir)
         try:
@@ -212,7 +281,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-        fee_schedule = FeeSchedule(default_taker_fee=Decimal(str(args.fee_rate)))
         engine = TriangularArbitrageEngine(
             fee_schedule=fee_schedule,
             validator=MarketDataValidator(max_age_seconds=settings.MAX_MARKET_DATA_AGE_SECONDS),
@@ -240,7 +308,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Unverified (no meta)  : "
             f"{sum(1 for o in opportunities if o.execution_eligibility == 'unverified')}"
         )
-        print(f"Taker fee rate/leg    : {args.fee_rate}")
+        print(f"Fallback fee rate/leg : {args.fee_rate if args.fee_rate is not None else 'none'}")
         print(f"Min profit (%)        : {settings.MIN_PROFIT_PERCENT}")
         print("-" * 72)
         if not opportunities:
@@ -268,6 +336,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.scan_cross_exchange:
+        try:
+            fee_schedule = _build_fee_schedule(args.exchange_fee, args.fee_rate)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
         logger = configure_logging(log_file=args.log_file)
         storage = SnapshotStorage(args.snapshot_dir)
         try:
@@ -280,7 +354,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-        fee_schedule = FeeSchedule(default_taker_fee=Decimal(str(args.fee_rate)))
         engine = CrossExchangeArbitrageEngine(
             fee_schedule=fee_schedule,
             validator=MarketDataValidator(max_age_seconds=settings.MAX_MARKET_DATA_AGE_SECONDS),
@@ -336,7 +409,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Rejected              : "
             f"{sum(1 for o in opportunities if o.execution_eligibility == 'rejected')}"
         )
-        print(f"Default taker fee/leg : {args.fee_rate}")
+        print(
+            "Exchange fees         : "
+            f"{', '.join(f'{k}={v}' for k, v in sorted(fee_schedule.exchange_taker_fees.items())) or 'none'}"
+        )
+        print(f"Fallback fee rate/leg : {args.fee_rate if args.fee_rate is not None else 'none'}")
         print(f"Min profit (%)        : {settings.MIN_PROFIT_PERCENT}")
         print(f"Min net profit        : {args.min_net_profit}")
         print("-" * 72)

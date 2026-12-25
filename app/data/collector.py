@@ -76,6 +76,13 @@ class CollectionSnapshot(BaseModel):
     tickers: tuple[MarketTicker, ...] = Field(default_factory=tuple)
     order_books: tuple[OrderBookSnapshot, ...] = Field(default_factory=tuple)
     errors: tuple[CollectionError, ...] = Field(default_factory=tuple)
+    verified_spot_markets: dict[str, tuple[str, ...]] | None = Field(
+        default=None,
+        description=(
+            "Per-exchange tuples of positively verified spot symbols from adapter metadata. "
+            "None indicates spot verification metadata was not collected."
+        ),
+    )
 
     @property
     def has_errors(self) -> bool:
@@ -121,6 +128,7 @@ class MarketDataCollector:
         order_book_limit: int = 20,
         filter_by_exchange_markets: bool = False,
         discover_markets: bool = False,
+        require_spot_verification: bool = False,
         logger: logging.Logger | None = None,
     ) -> None:
         if order_book_limit <= 0:
@@ -134,6 +142,7 @@ class MarketDataCollector:
         self._order_book_limit = order_book_limit
         self._filter_by_exchange_markets = filter_by_exchange_markets
         self._discover_markets = discover_markets
+        self._require_spot_verification = require_spot_verification
         self._validator = validator or MarketDataValidator()
         self._logger = logger or logging.getLogger("arbix_ai.collector")
 
@@ -148,6 +157,7 @@ class MarketDataCollector:
         order_book_limit: int = 20,
         filter_by_exchange_markets: bool = False,
         discover_markets: bool = False,
+        require_spot_verification: bool = False,
         logger: logging.Logger | None = None,
     ) -> "MarketDataCollector":
         """Create a collector configured from validated Settings."""
@@ -173,6 +183,7 @@ class MarketDataCollector:
             order_book_limit=order_book_limit,
             filter_by_exchange_markets=filter_by_exchange_markets,
             discover_markets=discover_markets,
+            require_spot_verification=require_spot_verification,
             logger=log,
         )
 
@@ -398,6 +409,7 @@ class MarketDataCollector:
         order_books: list[OrderBookSnapshot] = []
         statuses: list[ExchangeStatus] = []
         errors: list[CollectionError] = []
+        verified_spot_markets: dict[str, tuple[str, ...]] = {}
 
         for adapter in self._adapters:
             if check_connectivity:
@@ -431,9 +443,38 @@ class MarketDataCollector:
                     continue
 
             symbols_to_fetch = self._symbols
-            if self._filter_by_exchange_markets or self._discover_markets:
-                supported = adapter.get_supported_symbols(load_if_needed=self._discover_markets)
-                if supported is not None:
+            should_check_markets = (
+                self._filter_by_exchange_markets
+                or self._discover_markets
+                or self._require_spot_verification
+            )
+            if should_check_markets:
+                load_needed = self._discover_markets or self._require_spot_verification
+                supported = adapter.get_supported_symbols(load_if_needed=load_needed)
+                if supported is None:
+                    if self._require_spot_verification:
+                        errors.append(
+                            CollectionError(
+                                exchange=adapter.name,
+                                symbol="*",
+                                data_type="connectivity",
+                                code="VALIDATION_FAILED",
+                                message=(
+                                    f"Spot market metadata could not be verified for "
+                                    f"'{adapter.name}'; skipping collection."
+                                ),
+                            )
+                        )
+                        self._logger.warning(
+                            "Spot market verification failed; skipping exchange",
+                            extra={
+                                "event": "spot_verification_failed",
+                                "exchange": adapter.name,
+                            },
+                        )
+                        continue
+                else:
+                    verified_spot_markets[adapter.name] = supported
                     supported_set = set(supported)
                     filtered = tuple(sym for sym in self._symbols if sym in supported_set)
                     skipped = tuple(sym for sym in self._symbols if sym not in supported_set)
@@ -469,6 +510,7 @@ class MarketDataCollector:
             tickers=tuple(tickers),
             order_books=tuple(order_books),
             errors=tuple(errors),
+            verified_spot_markets=verified_spot_markets if verified_spot_markets else None,
         )
         self._logger.info(
             "Collection cycle complete",

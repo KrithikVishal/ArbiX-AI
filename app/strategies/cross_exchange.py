@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from itertools import combinations
 from typing import Mapping, Sequence
 
@@ -63,6 +63,19 @@ def _classify_freshness(issue_codes: set[str]) -> DataFreshnessStatus:
     return "invalid"
 
 
+def _safe_non_negative_decimal(value: object) -> Decimal | None:
+    """Safely convert a balance value to a finite non-negative Decimal."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not dec.is_finite() or dec < Decimal("0"):
+        return None
+    return dec
+
+
 def _evaluate_capital_availability(
     *,
     buy_exchange: str,
@@ -71,17 +84,72 @@ def _evaluate_capital_availability(
     base_currency: str,
     required_quote: Decimal,
     required_base: Decimal,
-    available_balances: Mapping[str, Mapping[str, Decimal]] | None,
+    available_balances: object,
 ) -> tuple[CapitalAvailabilityStatus, str | None]:
-    """Verify pre-funded inventory on both exchanges when balance metadata is provided."""
+    """Verify pre-funded inventory on both exchanges with strict validation.
+
+    Never crashes on malformed user-provided balance mappings:
+    - Missing balances / missing keys -> ``"unverified"``
+    - Malformed, negative, NaN, or Infinity values -> ``"unverified"`` with
+      an explicit ``INVALID_CAPITAL_BALANCE`` reason (never eligible).
+    - Valid balances below required -> ``"insufficient"``
+    - Valid balances >= required -> ``"available"``
+    """
     if available_balances is None:
         return (
             "unverified",
             "CAPITAL_UNVERIFIED: Pre-funded balances on buy/sell exchanges were not provided.",
         )
 
-    buy_map = {k.strip().upper(): v for k, v in available_balances.get(buy_exchange, {}).items()}
-    sell_map = {k.strip().upper(): v for k, v in available_balances.get(sell_exchange, {}).items()}
+    if not isinstance(available_balances, Mapping):
+        return (
+            "unverified",
+            "INVALID_CAPITAL_BALANCE: available_balances must be a mapping of exchange IDs to asset balances.",
+        )
+
+    normalized_exchanges: dict[str, object] = {}
+    for ex_key, ex_val in available_balances.items():
+        if not isinstance(ex_key, str) or not ex_key.strip():
+            return (
+                "unverified",
+                f"INVALID_CAPITAL_BALANCE: Invalid exchange identifier {ex_key!r}.",
+            )
+        normalized_exchanges[ex_key.strip().lower()] = ex_val
+
+    buy_raw = normalized_exchanges.get(buy_exchange)
+    sell_raw = normalized_exchanges.get(sell_exchange)
+
+    if buy_raw is None or sell_raw is None:
+        return (
+            "unverified",
+            f"CAPITAL_UNVERIFIED: Missing pre-funded balance mapping for "
+            f"'{buy_exchange}' or '{sell_exchange}'.",
+        )
+
+    if not isinstance(buy_raw, Mapping) or not isinstance(sell_raw, Mapping):
+        return (
+            "unverified",
+            f"INVALID_CAPITAL_BALANCE: Balance entries for '{buy_exchange}' and "
+            f"'{sell_exchange}' must be mappings of asset symbols to numeric amounts.",
+        )
+
+    buy_map: dict[str, object] = {}
+    for asset_key, asset_val in buy_raw.items():
+        if not isinstance(asset_key, str) or not asset_key.strip():
+            return (
+                "unverified",
+                f"INVALID_CAPITAL_BALANCE: Invalid asset identifier {asset_key!r} on '{buy_exchange}'.",
+            )
+        buy_map[asset_key.strip().upper()] = asset_val
+
+    sell_map: dict[str, object] = {}
+    for asset_key, asset_val in sell_raw.items():
+        if not isinstance(asset_key, str) or not asset_key.strip():
+            return (
+                "unverified",
+                f"INVALID_CAPITAL_BALANCE: Invalid asset identifier {asset_key!r} on '{sell_exchange}'.",
+            )
+        sell_map[asset_key.strip().upper()] = asset_val
 
     if quote_currency not in buy_map or base_currency not in sell_map:
         return (
@@ -90,8 +158,21 @@ def _evaluate_capital_availability(
             f"{quote_currency} on '{buy_exchange}' or {base_currency} on '{sell_exchange}'.",
         )
 
-    available_quote = Decimal(str(buy_map[quote_currency]))
-    available_base = Decimal(str(sell_map[base_currency]))
+    available_quote = _safe_non_negative_decimal(buy_map[quote_currency])
+    if available_quote is None:
+        return (
+            "unverified",
+            f"INVALID_CAPITAL_BALANCE: Invalid balance value {buy_map[quote_currency]!r} "
+            f"for {quote_currency} on '{buy_exchange}'.",
+        )
+
+    available_base = _safe_non_negative_decimal(sell_map[base_currency])
+    if available_base is None:
+        return (
+            "unverified",
+            f"INVALID_CAPITAL_BALANCE: Invalid balance value {sell_map[base_currency]!r} "
+            f"for {base_currency} on '{sell_exchange}'.",
+        )
 
     if available_quote < required_quote or available_base < required_base:
         return (
@@ -411,9 +492,16 @@ class CrossExchangeArbitrageEngine:
                 timestamps=timestamps,
             )
 
+        # Actual fee accounting (separate from zero-fee execution/quantity delta).
+        buy_fee_val: Decimal = sim["buy_fee"]  # type: ignore[assignment]
+        buy_avg_price_val: Decimal = sim["buy_avg_price"]  # type: ignore[assignment]
+        sell_fee_val: Decimal = sim["sell_fee"]  # type: ignore[assignment]
+        buy_fee_quote_equivalent = buy_fee_val * buy_avg_price_val
+        total_fees_quote = buy_fee_quote_equivalent + sell_fee_val
+
         # Execute independent zero-fee reference simulation on separate fresh ledgers.
         gross_profit: Decimal | None = None
-        total_fees_quote: Decimal | None = None
+        gross_to_net_execution_delta_quote: Decimal | None = None
         try:
             gross_sim = _simulate_pair_execution(
                 symbol=norm_symbol,
@@ -426,10 +514,10 @@ class CrossExchangeArbitrageEngine:
                 sell_constraints=sell_constraints,
             )
             gross_profit = gross_sim["net_profit"]  # type: ignore[assignment]
-            total_fees_quote = gross_profit - sim["net_profit"]  # type: ignore[operator]
+            gross_to_net_execution_delta_quote = gross_profit - sim["net_profit"]  # type: ignore[operator]
         except ConversionError:
             gross_profit = None
-            total_fees_quote = None
+            gross_to_net_execution_delta_quote = None
 
         # Constraint completeness: both exchanges must supply complete metadata to pass.
         if (
@@ -499,7 +587,7 @@ class CrossExchangeArbitrageEngine:
             buy_exchange=buy_ex,
             sell_exchange=sell_ex,
             requested_quote_amount=quote_amount,
-            buy_avg_price=sim["buy_avg_price"],  # type: ignore[arg-type]
+            buy_avg_price=buy_avg_price_val,
             sell_avg_price=sim["sell_avg_price"],  # type: ignore[arg-type]
             gross_base_quantity=sim["gross_base_quantity"],  # type: ignore[arg-type]
             net_base_quantity=sim["net_base_quantity"],  # type: ignore[arg-type]
@@ -507,13 +595,15 @@ class CrossExchangeArbitrageEngine:
             quote_amount_spent=quote_spent,
             gross_quote_proceeds=sim["gross_quote_proceeds"],  # type: ignore[arg-type]
             net_quote_proceeds=sim["net_quote_proceeds"],  # type: ignore[arg-type]
-            buy_fee=sim["buy_fee"],  # type: ignore[arg-type]
+            buy_fee=buy_fee_val,
             buy_fee_asset=base_ccy,
-            sell_fee=sim["sell_fee"],  # type: ignore[arg-type]
+            sell_fee=sell_fee_val,
             sell_fee_asset=quote_ccy,
             buy_fee_rate=buy_fee_rate,
             sell_fee_rate=sell_fee_rate,
+            buy_fee_quote_equivalent=buy_fee_quote_equivalent,
             total_fees_quote=total_fees_quote,
+            gross_to_net_execution_delta_quote=gross_to_net_execution_delta_quote,
             residual_quote_on_buy_exchange=sim["residual_quote"],  # type: ignore[arg-type]
             residual_base_on_buy_exchange=sim["residual_base"],  # type: ignore[arg-type]
             gross_profit=gross_profit,
@@ -556,27 +646,111 @@ class CrossExchangeArbitrageEngine:
         *,
         quote_amount: Decimal,
         constraints_by_exchange: Mapping[str, Mapping[str, MarketConstraints]] | None = None,
-        available_balances: Mapping[str, Mapping[str, Decimal]] | None = None,
+        available_balances: object = None,
         now: datetime | None = None,
     ) -> list[CrossExchangeOpportunity]:
-        """Discover common spot symbols across pairs of exchanges and evaluate both directions."""
-        # Group order books strictly by (exchange, symbol_key).
-        by_exchange: dict[str, dict[str, OrderBookSnapshot]] = {}
+        """Discover positively verified common spot symbols across exchange pairs.
+
+        - Rejects duplicate normalized ``(exchange, symbol)`` order books explicitly
+          without silently overwriting one book with another.
+        - Rejects markets lacking positive spot-market verification metadata in
+          ``snapshot.verified_spot_markets``.
+        """
+        detection_ts = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
+        norm_quote_amount = quote_amount if isinstance(quote_amount, Decimal) else Decimal(str(quote_amount))
+
+        # Group order books as lists so duplicate (exchange, symbol) entries are never overwritten.
+        by_exchange: dict[str, dict[str, list[OrderBookSnapshot]]] = {}
         for book in snapshot.order_books:
             ex = book.exchange.strip().lower()
             sym = book.symbol.strip().upper()
             if _split_spot_symbol(sym) is None:
                 continue
-            by_exchange.setdefault(ex, {})[sym] = book
+            by_exchange.setdefault(ex, {}).setdefault(sym, []).append(book)
+
+        # Normalize verified spot markets map if present on snapshot.
+        verified_map: dict[str, set[str]] | None = None
+        if snapshot.verified_spot_markets is not None:
+            verified_map = {
+                ex.strip().lower(): {s.strip().upper() for s in syms if isinstance(s, str)}
+                for ex, syms in snapshot.verified_spot_markets.items()
+            }
 
         exchanges = sorted(by_exchange.keys())
         opportunities: list[CrossExchangeOpportunity] = []
 
+        def _make_rejected(
+            sym: str,
+            buy_ex: str,
+            sell_ex: str,
+            reason: str,
+        ) -> CrossExchangeOpportunity:
+            parsed = _split_spot_symbol(sym)
+            base_ccy, quote_ccy = parsed if parsed is not None else ("", "")
+            return CrossExchangeOpportunity(
+                symbol=sym,
+                base_currency=base_ccy,
+                quote_currency=quote_ccy,
+                buy_exchange=buy_ex,
+                sell_exchange=sell_ex,
+                requested_quote_amount=norm_quote_amount,
+                detection_timestamp=detection_ts,
+                data_freshness_status="invalid",
+                constraints_status="unavailable",
+                capital_availability_status="unverified",
+                is_mathematically_profitable=False,
+                execution_eligibility="rejected",
+                rejection_reasons=(reason,),
+            )
+
         for ex_a, ex_b in combinations(exchanges, 2):
             common_symbols = sorted(set(by_exchange[ex_a].keys()) & set(by_exchange[ex_b].keys()))
             for sym in common_symbols:
-                book_a = by_exchange[ex_a][sym]
-                book_b = by_exchange[ex_b][sym]
+                books_a = by_exchange[ex_a][sym]
+                books_b = by_exchange[ex_b][sym]
+
+                # Reject duplicate normalized (exchange, symbol) books explicitly.
+                dup_reasons: list[str] = []
+                if len(books_a) > 1:
+                    dup_reasons.append(
+                        f"DUPLICATE_ORDER_BOOK: Found {len(books_a)} books for '{sym}' on '{ex_a}'."
+                    )
+                if len(books_b) > 1:
+                    dup_reasons.append(
+                        f"DUPLICATE_ORDER_BOOK: Found {len(books_b)} books for '{sym}' on '{ex_b}'."
+                    )
+                if dup_reasons:
+                    reason_text = "; ".join(dup_reasons)
+                    opportunities.append(_make_rejected(sym, ex_a, ex_b, reason_text))
+                    opportunities.append(_make_rejected(sym, ex_b, ex_a, reason_text))
+                    continue
+
+                # Require positive spot-market verification metadata for BOTH exchanges.
+                if verified_map is None:
+                    reason_text = (
+                        f"SPOT_VERIFICATION_MISSING: Snapshot does not contain "
+                        f"verified_spot_markets metadata for '{sym}'."
+                    )
+                    opportunities.append(_make_rejected(sym, ex_a, ex_b, reason_text))
+                    opportunities.append(_make_rejected(sym, ex_b, ex_a, reason_text))
+                    continue
+
+                unverified_exchanges: list[str] = []
+                if sym not in verified_map.get(ex_a, set()):
+                    unverified_exchanges.append(ex_a)
+                if sym not in verified_map.get(ex_b, set()):
+                    unverified_exchanges.append(ex_b)
+                if unverified_exchanges:
+                    reason_text = (
+                        f"SPOT_MARKET_UNVERIFIED: '{sym}' is not positively verified as a spot "
+                        f"market on {', '.join(unverified_exchanges)}."
+                    )
+                    opportunities.append(_make_rejected(sym, ex_a, ex_b, reason_text))
+                    opportunities.append(_make_rejected(sym, ex_b, ex_a, reason_text))
+                    continue
+
+                book_a = books_a[0]
+                book_b = books_b[0]
                 c_a = (
                     constraints_by_exchange.get(ex_a, {}).get(sym)
                     if constraints_by_exchange
@@ -595,7 +769,7 @@ class CrossExchangeArbitrageEngine:
                         sell_exchange=ex_b,
                         buy_book=book_a,
                         sell_book=book_b,
-                        quote_amount=quote_amount,
+                        quote_amount=norm_quote_amount,
                         buy_constraints=c_a,
                         sell_constraints=c_b,
                         available_balances=available_balances,
@@ -610,7 +784,7 @@ class CrossExchangeArbitrageEngine:
                         sell_exchange=ex_a,
                         buy_book=book_b,
                         sell_book=book_a,
-                        quote_amount=quote_amount,
+                        quote_amount=norm_quote_amount,
                         buy_constraints=c_b,
                         sell_constraints=c_a,
                         available_balances=available_balances,

@@ -158,14 +158,14 @@ python run.py --collect --exchanges binance --symbols BTC/USDT ETH/BTC ETH/USDT
 
 ### Scan latest stored snapshot for triangular arbitrage opportunities
 ```powershell
-python run.py --scan-triangular --start-asset USDT --investment 1000 --fee-rate 0.001
+python run.py --scan-triangular --start-asset USDT --investment 1000 --exchange-fee binance=0.001
 ```
 
 ### Scan latest stored snapshot for cross-exchange spot arbitrage
 ```powershell
-python run.py --scan-cross-exchange --investment 9000 --fee-rate 0.001 --min-net-profit 0
+python run.py --scan-cross-exchange --investment 9000 --exchange-fee binance=0.001 --exchange-fee kraken=0.002 --min-net-profit 0
 ```
-Reports are saved atomically under `data/scans/cross_exchange_*.json`. Works fully offline with stored or synthetic snapshots (`--snapshot path\to\snapshot.json`).
+`--fee-rate` is an explicit fallback only when an exchange has no `--exchange-fee` entry (omitting both rejects unconfigured exchanges with `MISSING_FEE_CONFIG`). Reports are saved atomically under `data/scans/cross_exchange_*.json`. Works fully offline with stored or synthetic snapshots (`--snapshot path\to\snapshot.json`).
 
 ### Run offline unit tests (default)
 ```powershell
@@ -180,16 +180,19 @@ pytest -m integration -v
 
 ---
 
-## Cross-Exchange Arbitrage (Milestone 4.0)
+## Cross-Exchange Arbitrage (Milestones 4.0–4.1)
 
 - **Module:** `app/strategies/cross_exchange.py` (independent of the triangular strategy).
 - **Model:** `CrossExchangeOpportunity` in `app/strategies/opportunity.py`.
-- **Both directions evaluated:** For every common spot `BASE/QUOTE` symbol across distinct pairs of exchanges, evaluates both `Buy A / Sell B` and `Buy B / Sell A` using independent `_LiquidityLedger` instances (never mutating input snapshots and never sharing state across directions or opportunities).
-- **Fee methodology:** Independent per-exchange taker fees from `FeeSchedule` applied via `apply_output_fee()`:
-  - Buy leg deducts the buy exchange's taker fee from the **base** output (`net_base_quantity`).
-  - Sell leg sells only `net_base_quantity` and deducts the sell exchange's taker fee from the **quote** output (`net_quote_proceeds`).
-  - Zero-fee reference profit (`gross_profit`) and `total_fees_quote` use separate independent ledgers.
-- **Pre-funded inventory assumption:** Transfers between exchanges are **not** instantaneous due to withdrawal processing, blockchain confirmations, and network fees. This milestone assumes pre-funded inventory on both exchanges (quote currency on `buy_exchange`, base currency on `sell_exchange`) and explicitly reports `required_quote_balance` and `required_base_balance`. Without supplied balance metadata, `capital_availability_status` is `"unverified"` and `execution_eligibility` is never `"eligible"`.
+- **Positive spot verification:** Multi-exchange collection enforces positive spot-market verification via `adapter.get_supported_symbols(load_if_needed=True)` and stores `verified_spot_markets` in `CollectionSnapshot`. Old snapshots without `verified_spot_markets` (or pairs missing positive spot verification on either exchange) are explicitly rejected.
+- **Duplicate book rejection:** Duplicate normalized `(exchange, symbol)` books (including casing collisions) are rejected explicitly with `DUPLICATE_ORDER_BOOK` rather than overwritten.
+- **Both directions evaluated:** For every positively verified common spot `BASE/QUOTE` symbol across distinct pairs of exchanges, evaluates both `Buy A / Sell B` and `Buy B / Sell A` using independent `_LiquidityLedger` instances (never mutating input snapshots and never sharing state across directions or opportunities).
+- **Fee methodology vs. execution delta:**
+  - `buy_fee` is deducted in `base_currency`; `buy_fee_quote_equivalent = buy_fee * buy_avg_price`.
+  - `sell_fee` is deducted in `quote_currency`.
+  - `total_fees_quote = buy_fee_quote_equivalent + sell_fee` (actual fees only).
+  - `gross_to_net_execution_delta_quote = gross_profit - net_profit` (measured against the independent zero-fee reference simulation; includes both fees and depth/quantity differences).
+- **Pre-funded inventory & capital validation:** Assumes pre-funded inventory on both exchanges (quote on `buy_exchange`, base on `sell_exchange`). Transfers are **not** assumed instantaneous. Missing balances report `"unverified"`; malformed, negative, `NaN`, or `Infinity` balances report `"unverified"` with `INVALID_CAPITAL_BALANCE` and never crash or approve eligibility.
 - **Ranking:** Ranked by execution eligibility, mathematical profitability, and **net return percentage** (never by gross price spread).
 
 ---

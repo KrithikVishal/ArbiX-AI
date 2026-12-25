@@ -96,8 +96,10 @@ class TestCrossExchangeExecutionAndFees:
         assert opp_a.buy_fee_rate == Decimal("0.001")
         assert opp_a.sell_fee_rate == Decimal("0.002")
         assert opp_a.gross_profit == Decimal("100")  # zero-fee: 0.1 * 91000 - 9000 = 100
-        assert opp_a.total_fees_quote == Decimal("27.2818")
-        assert opp_a.gross_profit - opp_a.total_fees_quote == opp_a.net_profit
+        assert opp_a.buy_fee_quote_equivalent == Decimal("9.0000")
+        assert opp_a.total_fees_quote == Decimal("27.1818")
+        assert opp_a.gross_to_net_execution_delta_quote == Decimal("27.2818")
+        assert opp_a.gross_profit - opp_a.gross_to_net_execution_delta_quote == opp_a.net_profit
         assert opp_a.is_mathematically_profitable is True
         # Missing constraints AND missing capital balances -> NOT eligible
         assert opp_a.constraints_status == "unavailable"
@@ -390,6 +392,10 @@ class TestSnapshotDiscoveryRankingAndCLI:
                 _book("binance", "ETH/USDT", [["2990", "10"]], [["3000", "10"]], now),
                 _book("kraken", "ETH/USDT", [["3100", "10"]], [["3110", "10"]], now),
             ),
+            verified_spot_markets={
+                "binance": ("BTC/USDT", "ETH/USDT"),
+                "kraken": ("BTC/USDT", "ETH/USDT"),
+            },
         )
         storage = SnapshotStorage(tmp_path / "snapshots")
         snap_path = storage.save_snapshot(snapshot)
