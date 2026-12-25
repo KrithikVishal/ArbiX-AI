@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -223,3 +223,57 @@ class TestRiskEngineRejections:
         engine = RiskEngine(_policy())
         with pytest.raises(TypeError, match="Unsupported opportunity type"):
             engine.evaluate("not-an-opportunity", _context(), now=_now())  # type: ignore[arg-type]
+
+
+class TestIndependentExecutionStateAndTimestamps:
+    @pytest.mark.parametrize("bad_constraints", ["failed", "unavailable"])
+    def test_triangular_eligible_with_non_passed_constraints_rejected(
+        self, bad_constraints: str
+    ) -> None:
+        engine = RiskEngine(_policy())
+        opp = _triangular_opp(
+            execution_eligibility="eligible",
+            constraints_status=bad_constraints,
+        )
+        res = engine.evaluate(opp, _context(), now=_now())
+        assert res.approved is False
+        assert any("CONSTRAINTS_NOT_PASSED" in r for r in res.rejection_reasons)
+
+    @pytest.mark.parametrize("bad_constraints", ["failed", "unavailable"])
+    def test_cross_exchange_eligible_with_non_passed_constraints_rejected(
+        self, bad_constraints: str
+    ) -> None:
+        engine = RiskEngine(_policy())
+        opp = _cross_opp(
+            execution_eligibility="eligible",
+            constraints_status=bad_constraints,
+        )
+        res = engine.evaluate(opp, _context(), now=_now())
+        assert res.approved is False
+        assert any("CONSTRAINTS_NOT_PASSED" in r for r in res.rejection_reasons)
+
+    @pytest.mark.parametrize("bad_freshness", ["stale", "future", "invalid", "skewed"])
+    def test_cross_exchange_non_fresh_data_rejected(self, bad_freshness: str) -> None:
+        engine = RiskEngine(_policy())
+        opp = _cross_opp(
+            execution_eligibility="eligible",
+            data_freshness_status=bad_freshness,
+        )
+        res = engine.evaluate(opp, _context(), now=_now())
+        assert res.approved is False
+        assert any("MARKET_DATA_NOT_FRESH" in r for r in res.rejection_reasons)
+
+    def test_rejects_naive_evaluation_timestamp(self) -> None:
+        engine = RiskEngine(_policy())
+        naive_now = datetime(2026, 12, 25, 12, 0, 0)
+        with pytest.raises(ValueError, match="timezone-aware"):
+            engine.evaluate(_triangular_opp(), _context(), now=naive_now)
+
+    def test_normalizes_non_utc_aware_timestamp_to_utc(self) -> None:
+        engine = RiskEngine(_policy())
+        ist = timezone(timedelta(hours=5, minutes=30))
+        ist_now = datetime(2026, 12, 25, 17, 30, 0, tzinfo=ist)
+        res = engine.evaluate(_cross_opp(), _context(), now=ist_now)
+        assert res.approved is True
+        assert res.evaluation_timestamp.tzinfo == timezone.utc
+        assert res.evaluation_timestamp == datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)

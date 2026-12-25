@@ -51,7 +51,15 @@ class RiskEngine:
         Collects all simultaneous violations instead of stopping at the first failure.
         Never mutates ``opportunity`` or ``context``, and never treats missing values as zero.
         """
-        eval_ts = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
+        if now is None:
+            eval_ts = datetime.now(timezone.utc)
+        else:
+            if not isinstance(now, datetime) or now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
+                raise ValueError(
+                    "Evaluation timestamp 'now' must be a timezone-aware datetime."
+                )
+            eval_ts = now.astimezone(timezone.utc)
+
         reasons: list[str] = []
 
         if isinstance(opportunity, TriangularOpportunity):
@@ -65,6 +73,11 @@ class RiskEngine:
         elif isinstance(opportunity, CrossExchangeOpportunity):
             opp_currency = opportunity.quote_currency.strip().upper()
             notional = opportunity.quote_amount_spent
+            if opportunity.data_freshness_status != "fresh":
+                reasons.append(
+                    f"MARKET_DATA_NOT_FRESH: Market data freshness status is "
+                    f"'{opportunity.data_freshness_status}', expected 'fresh'."
+                )
             if opportunity.capital_availability_status != "available":
                 reasons.append(
                     f"CAPITAL_NOT_AVAILABLE: Capital availability status is "
@@ -91,10 +104,15 @@ class RiskEngine:
                 f"RiskPolicy currency '{self._policy.currency}'."
             )
 
-        # Mathematical profitability & execution eligibility checks.
+        # Mathematical profitability & independent execution-state checks.
         if not opportunity.is_mathematically_profitable:
             reasons.append(
                 "NOT_MATHEMATICALLY_PROFITABLE: Opportunity is not marked mathematically profitable."
+            )
+        if opportunity.constraints_status != "passed":
+            reasons.append(
+                f"CONSTRAINTS_NOT_PASSED: Constraints status is "
+                f"'{opportunity.constraints_status}', expected 'passed'."
             )
         if opportunity.execution_eligibility != "eligible":
             reasons.append(
