@@ -2,7 +2,7 @@
 
 Cryptocurrency arbitrage research and **paper-trading only** platform built with Python, Pydantic, CCXT, SQLite, Streamlit, and Pytest.
 
-> **Milestones 1–3.2 Complete** — Foundation, public market-data collector, triangular arbitrage detection engine, depth-aware residual balance valuation, explicit CCXT-compatible precision modes, separated execution eligibility statuses, and strict spot-market filtering. Cross-exchange arbitrage, paper execution engine, wallets, dashboard UI, AI analyst, and historical replay remain deferred to later milestones.
+> **Milestones 1–3.3 Complete** — Foundation, public market-data collector, triangular arbitrage detection engine, per-evaluation liquidity consumption ledger (with independent gross-reference ledger), exact symbol identity validation, depth-aware residual valuation, explicit CCXT-compatible precision modes, separated execution eligibility statuses, and positive spot-market metadata filtering. Cross-exchange arbitrage, paper execution engine, wallets, dashboard UI, AI analyst, and historical replay remain deferred to later milestones.
 
 ---
 

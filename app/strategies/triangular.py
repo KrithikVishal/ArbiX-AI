@@ -50,6 +50,52 @@ class ConversionError(ValueError):
         super().__init__(f"[{code}] {message}")
 
 
+class _LiquidityLedger:
+    """Tracks remaining bid/ask liquidity per symbol for a single evaluation.
+
+    Initializes independent mutable Decimal copies from validated
+    ``OrderBookSnapshot`` objects so original snapshots are never mutated.
+    """
+
+    def __init__(self, initial_books: Mapping[str, OrderBookSnapshot] | None = None) -> None:
+        self._bids: dict[str, list[OrderBookLevel]] = {}
+        self._asks: dict[str, list[OrderBookLevel]] = {}
+        if initial_books:
+            for symbol, book in initial_books.items():
+                self.register(symbol, book)
+
+    def register(self, symbol: str, book: OrderBookSnapshot) -> str:
+        key = symbol.strip().upper()
+        if key not in self._bids:
+            self._bids[key] = sorted(
+                (OrderBookLevel(price=lvl.price, quantity=lvl.quantity) for lvl in book.bids),
+                key=lambda lvl: lvl.price,
+                reverse=True,
+            )
+        if key not in self._asks:
+            self._asks[key] = sorted(
+                (OrderBookLevel(price=lvl.price, quantity=lvl.quantity) for lvl in book.asks),
+                key=lambda lvl: lvl.price,
+            )
+        return key
+
+    def get_bids(self, symbol: str, book: OrderBookSnapshot) -> list[OrderBookLevel]:
+        key = self.register(symbol, book)
+        return list(self._bids[key])
+
+    def get_asks(self, symbol: str, book: OrderBookSnapshot) -> list[OrderBookLevel]:
+        key = self.register(symbol, book)
+        return list(self._asks[key])
+
+    def set_bids(self, symbol: str, levels: Sequence[OrderBookLevel]) -> None:
+        key = symbol.strip().upper()
+        self._bids[key] = list(levels)
+
+    def set_asks(self, symbol: str, levels: Sequence[OrderBookLevel]) -> None:
+        key = symbol.strip().upper()
+        self._asks[key] = list(levels)
+
+
 def _round_down_amount(
     value: Decimal,
     precision: Decimal | int,
@@ -220,16 +266,161 @@ def _walk_asks_for_exact_base(
     return quote_cost, levels_consumed
 
 
+def _consume_bids_sell_base(
+    levels: Sequence[OrderBookLevel],
+    base_to_sell: Decimal,
+) -> tuple[Decimal, Decimal, int, list[OrderBookLevel]]:
+    """Consume bid levels (descending) and return updated remaining levels."""
+    if not levels:
+        raise ConversionError("EMPTY_ORDER_BOOK", "Order book bids side is empty.")
+
+    sorted_bids = sorted(levels, key=lambda lvl: lvl.price, reverse=True)
+    remaining_base = base_to_sell
+    quote_received = Decimal("0")
+    base_consumed = Decimal("0")
+    levels_consumed = 0
+    remaining_levels: list[OrderBookLevel] = []
+
+    for level in sorted_bids:
+        if level.price <= Decimal("0") or level.quantity < Decimal("0"):
+            raise ConversionError(
+                "INVALID_ORDER_BOOK_LEVEL",
+                f"Invalid bid level: price={level.price}, quantity={level.quantity}.",
+            )
+        if remaining_base == Decimal("0") or level.quantity == Decimal("0"):
+            if level.quantity > Decimal("0"):
+                remaining_levels.append(level)
+            continue
+
+        take_base = min(remaining_base, level.quantity)
+        quote_received += take_base * level.price
+        base_consumed += take_base
+        remaining_base -= take_base
+        levels_consumed += 1
+        leftover = level.quantity - take_base
+        if leftover > Decimal("0"):
+            remaining_levels.append(OrderBookLevel(price=level.price, quantity=leftover))
+
+    if remaining_base > Decimal("0"):
+        raise ConversionError(
+            "INSUFFICIENT_LIQUIDITY",
+            f"Insufficient bid liquidity: short by {remaining_base} base units.",
+        )
+
+    return quote_received, base_consumed, levels_consumed, remaining_levels
+
+
+def _consume_asks_buy_base(
+    levels: Sequence[OrderBookLevel],
+    quote_to_spend: Decimal,
+) -> tuple[Decimal, Decimal, int, list[OrderBookLevel]]:
+    """Consume ask levels (ascending) and return updated remaining levels."""
+    if not levels:
+        raise ConversionError("EMPTY_ORDER_BOOK", "Order book asks side is empty.")
+
+    sorted_asks = sorted(levels, key=lambda lvl: lvl.price)
+    remaining_quote = quote_to_spend
+    base_received = Decimal("0")
+    quote_consumed = Decimal("0")
+    levels_consumed = 0
+    remaining_levels: list[OrderBookLevel] = []
+
+    for level in sorted_asks:
+        if level.price <= Decimal("0") or level.quantity < Decimal("0"):
+            raise ConversionError(
+                "INVALID_ORDER_BOOK_LEVEL",
+                f"Invalid ask level: price={level.price}, quantity={level.quantity}.",
+            )
+        if remaining_quote == Decimal("0") or level.quantity == Decimal("0"):
+            if level.quantity > Decimal("0"):
+                remaining_levels.append(level)
+            continue
+
+        level_quote_capacity = level.price * level.quantity
+        if remaining_quote <= level_quote_capacity:
+            bought_base = remaining_quote / level.price
+            base_received += bought_base
+            quote_consumed += remaining_quote
+            remaining_quote = Decimal("0")
+            levels_consumed += 1
+            leftover = level.quantity - bought_base
+            if leftover > Decimal("0"):
+                remaining_levels.append(OrderBookLevel(price=level.price, quantity=leftover))
+            continue
+
+        base_received += level.quantity
+        quote_consumed += level_quote_capacity
+        remaining_quote -= level_quote_capacity
+        levels_consumed += 1
+
+    if remaining_quote > Decimal("0"):
+        raise ConversionError(
+            "INSUFFICIENT_LIQUIDITY",
+            f"Insufficient ask liquidity: short by {remaining_quote} quote units.",
+        )
+
+    return base_received, quote_consumed, levels_consumed, remaining_levels
+
+
+def _consume_asks_for_exact_base(
+    levels: Sequence[OrderBookLevel],
+    target_base: Decimal,
+) -> tuple[Decimal, int, list[OrderBookLevel]]:
+    """Consume ask levels (ascending) for exact ``target_base`` and return remaining levels."""
+    if not levels:
+        raise ConversionError("EMPTY_ORDER_BOOK", "Order book asks side is empty.")
+
+    sorted_asks = sorted(levels, key=lambda lvl: lvl.price)
+    remaining_base = target_base
+    quote_cost = Decimal("0")
+    levels_consumed = 0
+    remaining_levels: list[OrderBookLevel] = []
+
+    for level in sorted_asks:
+        if level.price <= Decimal("0") or level.quantity < Decimal("0"):
+            raise ConversionError(
+                "INVALID_ORDER_BOOK_LEVEL",
+                f"Invalid ask level: price={level.price}, quantity={level.quantity}.",
+            )
+        if remaining_base == Decimal("0") or level.quantity == Decimal("0"):
+            if level.quantity > Decimal("0"):
+                remaining_levels.append(level)
+            continue
+
+        take_base = min(remaining_base, level.quantity)
+        quote_cost += take_base * level.price
+        remaining_base -= take_base
+        levels_consumed += 1
+        leftover = level.quantity - take_base
+        if leftover > Decimal("0"):
+            remaining_levels.append(OrderBookLevel(price=level.price, quantity=leftover))
+
+    if remaining_base > Decimal("0"):
+        raise ConversionError(
+            "INSUFFICIENT_LIQUIDITY",
+            f"Insufficient ask liquidity for exact base quantity {target_base}: "
+            f"short by {remaining_base} base units.",
+        )
+
+    return quote_cost, levels_consumed, remaining_levels
+
+
 def _validate_valuation_book(
     book: OrderBookSnapshot,
     *,
     expected_exchange: str,
+    expected_symbol: str,
     validator: MarketDataValidator,
     reference_timestamps: Sequence[datetime],
     max_timestamp_skew_seconds: float,
     now: datetime | None,
 ) -> str | None:
     """Return an error reason string if ``book`` is unsafe for residual valuation."""
+    if book.symbol.strip().upper() != expected_symbol.strip().upper():
+        return (
+            f"SYMBOL_MISMATCH ({expected_symbol}): valuation book symbol is "
+            f"'{book.symbol}', expected '{expected_symbol}'."
+        )
     if book.exchange.lower() != expected_exchange.lower():
         return (
             f"WRONG_EXCHANGE ({book.symbol}): valuation book belongs to "
@@ -257,18 +448,19 @@ def _value_residual_in_start_asset(
     exchange: str,
     order_books: Mapping[str, OrderBookSnapshot],
     validator: MarketDataValidator,
+    ledger: _LiquidityLedger | None = None,
     reference_timestamps: Sequence[datetime] = (),
     max_timestamp_skew_seconds: float = 5.0,
     now: datetime | None = None,
 ) -> tuple[Decimal | None, str | None]:
-    """Conservatively value a residual asset in ``start_asset`` using full order-book depth.
+    """Conservatively value a residual asset in ``start_asset`` using remaining depth.
 
     Rules:
-    - Direct ``ASSET/START``: sell ``amount`` against **bids** (descending).
-    - Inverse ``START/ASSET``: compute exact ``START`` cost to buy ``amount``
-      against **asks** (ascending).
-    - Validates exchange identity, staleness, empty/invalid books, and timestamp skew.
-    - Rejects valuation if full residual quantity cannot be satisfied by book depth.
+    - Direct ``ASSET/START``: consume remaining **bids** (descending).
+    - Inverse ``START/ASSET``: consume remaining **asks** (ascending).
+    - Validates exact symbol identity, exchange identity, staleness,
+      empty/invalid books, and timestamp skew.
+    - Rejects valuation if remaining depth cannot satisfy the full residual.
 
     Returns ``(valued_amount_or_none, failure_reason_or_none)``.
     """
@@ -286,6 +478,7 @@ def _value_residual_in_start_asset(
         invalid_reason = _validate_valuation_book(
             direct,
             expected_exchange=exchange,
+            expected_symbol=direct_symbol,
             validator=validator,
             reference_timestamps=reference_timestamps,
             max_timestamp_skew_seconds=max_timestamp_skew_seconds,
@@ -294,8 +487,13 @@ def _value_residual_in_start_asset(
         if invalid_reason is not None:
             reasons.append(invalid_reason)
         else:
+            bid_levels = ledger.get_bids(direct_symbol, direct) if ledger else direct.bids
             try:
-                quote_received, _base_used, _levels = _walk_bids_sell_base(direct.bids, amount)
+                quote_received, _base_used, _levels, remaining_bids = _consume_bids_sell_base(
+                    bid_levels, amount
+                )
+                if ledger is not None:
+                    ledger.set_bids(direct_symbol, remaining_bids)
                 return quote_received, None
             except ConversionError as exc:
                 reasons.append(f"{exc.code} ({direct_symbol}): {exc.message}")
@@ -305,6 +503,7 @@ def _value_residual_in_start_asset(
         invalid_reason = _validate_valuation_book(
             inverse,
             expected_exchange=exchange,
+            expected_symbol=inverse_symbol,
             validator=validator,
             reference_timestamps=reference_timestamps,
             max_timestamp_skew_seconds=max_timestamp_skew_seconds,
@@ -313,8 +512,13 @@ def _value_residual_in_start_asset(
         if invalid_reason is not None:
             reasons.append(invalid_reason)
         else:
+            ask_levels = ledger.get_asks(inverse_symbol, inverse) if ledger else inverse.asks
             try:
-                base_received, _quote_used, _levels = _walk_asks_buy_base(inverse.asks, amount)
+                base_received, _quote_used, _levels, remaining_asks = _consume_asks_buy_base(
+                    ask_levels, amount
+                )
+                if ledger is not None:
+                    ledger.set_asks(inverse_symbol, remaining_asks)
                 return base_received, None
             except ConversionError as exc:
                 reasons.append(f"{exc.code} ({inverse_symbol}): {exc.message}")
@@ -335,6 +539,7 @@ def convert_using_order_book(
     input_amount: Decimal,
     fee_rate: Decimal,
     constraints: MarketConstraints | None = None,
+    ledger: _LiquidityLedger | None = None,
 ) -> ConversionLegResult:
     """Convert ``input_amount`` of ``input_asset`` using full order-book depth.
 
@@ -342,9 +547,9 @@ def convert_using_order_book(
     - ``input_asset == BASE`` -> ``sell_base`` against **bids**
     - ``input_asset == QUOTE`` -> ``buy_base`` against **asks**
 
-    Tracks exact executed input vs unspent residual input on both sides,
-    applies explicit precision modes when provided, and deducts ``fee_rate``
-    from the output asset.
+    When ``ledger`` is provided, consumes remaining liquidity from the ledger
+    and commits decremented levels only after all checks pass. The original
+    ``order_book`` snapshot is never mutated.
     """
     if not isinstance(input_amount, Decimal):
         input_amount = Decimal(str(input_amount))
@@ -359,13 +564,17 @@ def convert_using_order_book(
             "INVALID_SYMBOL",
             f"Order book symbol '{order_book.symbol}' is not in BASE/QUOTE format.",
         )
-    base_asset, quote_asset = order_book.symbol.upper().split("/", 1)
+    symbol_key = order_book.symbol.strip().upper()
+    base_asset, quote_asset = symbol_key.split("/", 1)
     asset = input_asset.strip().upper()
     requested_input = input_amount
 
     has_amount_precision = (
         constraints is not None and constraints.amount_precision is not None
     )
+
+    updated_bids: list[OrderBookLevel] | None = None
+    updated_asks: list[OrderBookLevel] | None = None
 
     if asset == base_asset:
         direction: ConversionDirection = "sell_base"
@@ -386,8 +595,9 @@ def convert_using_order_book(
                 )
 
         residual_input = requested_input - executed_input
-        gross_output_raw, base_consumed, levels_consumed = _walk_bids_sell_base(
-            order_book.bids, executed_input
+        bid_levels = ledger.get_bids(symbol_key, order_book) if ledger else order_book.bids
+        gross_output_raw, base_consumed, levels_consumed, updated_bids = _consume_bids_sell_base(
+            bid_levels, executed_input
         )
         gross_output = gross_output_raw
         quote_consumed = gross_output
@@ -399,8 +609,9 @@ def convert_using_order_book(
         output_asset = base_asset
         requested_notional = requested_input
 
-        raw_base_output, raw_quote_consumed, levels_consumed = _walk_asks_buy_base(
-            order_book.asks, requested_input
+        ask_levels = ledger.get_asks(symbol_key, order_book) if ledger else order_book.asks
+        raw_base_output, raw_quote_consumed, levels_consumed, updated_asks = _consume_asks_buy_base(
+            ask_levels, requested_input
         )
         gross_output_raw = raw_base_output
         gross_output = raw_base_output
@@ -418,17 +629,16 @@ def convert_using_order_book(
                     f"Output amount {raw_base_output} {base_asset} rounds down to 0 "
                     f"with {constraints.amount_precision_mode}={constraints.amount_precision}.",
                 )
-            # Re-walk asks for the exact rounded base quantity so leftover quote
-            # is accounted for as residual input instead of silently discarded.
-            exact_quote_cost, levels_consumed = _walk_asks_for_exact_base(
-                order_book.asks, rounded_base
+            # Re-walk remaining asks for the exact rounded base quantity so leftover
+            # quote is accounted for as residual input and depth is counted once.
+            exact_quote_cost, levels_consumed, updated_asks = _consume_asks_for_exact_base(
+                ask_levels, rounded_base
             )
             gross_output = rounded_base
             executed_input = exact_quote_cost
 
         residual_input = requested_input - executed_input
         if residual_input < Decimal("0"):
-            # Guard against extreme decimal division edge cases.
             raise ConversionError(
                 "INSUFFICIENT_LIQUIDITY",
                 f"Rounded execution cost {executed_input} exceeds requested input {requested_input}.",
@@ -464,6 +674,13 @@ def convert_using_order_book(
             )
 
     net_output, fee_amount = apply_output_fee(gross_output, fee_rate)
+
+    # Commit consumed liquidity to the ledger only after all checks succeed.
+    if ledger is not None:
+        if updated_bids is not None:
+            ledger.set_bids(symbol_key, updated_bids)
+        if updated_asks is not None:
+            ledger.set_asks(symbol_key, updated_asks)
 
     return ConversionLegResult(
         symbol=order_book.symbol,
@@ -577,6 +794,12 @@ class TriangularArbitrageEngine:
             if book is None:
                 rejection_reasons.append(f"MISSING_ORDER_BOOK: Missing order book for {leg.symbol}.")
                 continue
+            if book.symbol.strip().upper() != leg.symbol.strip().upper():
+                rejection_reasons.append(
+                    f"SYMBOL_MISMATCH: Order book symbol is '{book.symbol}', "
+                    f"expected '{leg.symbol}'."
+                )
+                continue
             if book.exchange.lower() != cycle.exchange.lower():
                 rejection_reasons.append(
                     f"EXCHANGE_MISMATCH: Order book for {leg.symbol} belongs to "
@@ -628,7 +851,8 @@ class TriangularArbitrageEngine:
                 ),
             )
 
-        # 3. Execute the 3 fee-adjusted conversion legs while tracking asset balances & residuals.
+        # 3. Execute the 3 fee-adjusted conversion legs using a shared liquidity ledger.
+        fee_ledger = _LiquidityLedger({book.symbol: book for book in cycle_books})
         balances: dict[str, Decimal] = {cycle.start_asset: initial_investment}
         leg_results: list[ConversionLegResult] = []
         leg_statuses: list[ConstraintCheckStatus] = []
@@ -643,6 +867,7 @@ class TriangularArbitrageEngine:
                     input_amount=available_input,
                     fee_rate=taker_fee,
                     constraints=constraints,
+                    ledger=fee_ledger,
                 )
             except ConversionError as exc:
                 status: ConstraintCheckStatus = (
@@ -694,7 +919,7 @@ class TriangularArbitrageEngine:
                     )
                 )
 
-        # Compute conservative depth-aware total portfolio value in start_asset.
+        # Compute conservative depth-aware total portfolio value using REMAINING fee_ledger depth.
         residual_value_total = Decimal("0")
         valued_residuals_count = 0
         unvalued_residuals: list[ResidualBalance] = []
@@ -710,6 +935,7 @@ class TriangularArbitrageEngine:
                 exchange=cycle.exchange,
                 order_books=normalized_books,
                 validator=self._validator,
+                ledger=fee_ledger,
                 reference_timestamps=timestamps,
                 max_timestamp_skew_seconds=self._max_timestamp_skew_seconds,
                 now=now,
@@ -732,11 +958,12 @@ class TriangularArbitrageEngine:
             residual_valuation_status = "unavailable"
             total_portfolio_value = None
 
-        # 4. Zero-fee reference simulation to measure gross profit and fee drag in start_asset.
+        # 4. Zero-fee reference simulation using its own INDEPENDENT liquidity ledger.
         gross_profit: Decimal | None = None
         total_fees: Decimal | None = None
         if total_portfolio_value is not None:
             try:
+                gross_ledger = _LiquidityLedger({book.symbol: book for book in cycle_books})
                 gross_balances: dict[str, Decimal] = {cycle.start_asset: initial_investment}
                 for leg, book in zip(cycle.legs, cycle_books):
                     constraints = normalized_constraints.get(leg.symbol)
@@ -747,6 +974,7 @@ class TriangularArbitrageEngine:
                         input_amount=gross_input,
                         fee_rate=Decimal("0"),
                         constraints=constraints,
+                        ledger=gross_ledger,
                     )
                     gross_balances[leg.input_asset] = gross_input - gross_leg.executed_input_amount
                     gross_balances[leg.output_asset] = (
@@ -766,6 +994,7 @@ class TriangularArbitrageEngine:
                         exchange=cycle.exchange,
                         order_books=normalized_books,
                         validator=self._validator,
+                        ledger=gross_ledger,
                         reference_timestamps=timestamps,
                         max_timestamp_skew_seconds=self._max_timestamp_skew_seconds,
                         now=now,

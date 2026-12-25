@@ -297,19 +297,27 @@ class CCXTPublicExchangeAdapter(ExchangeAdapter):
         for sym, meta in markets.items():
             if not isinstance(sym, str) or "/" not in sym or ":" in sym:
                 continue
-            if isinstance(meta, dict):
-                if meta.get("active") is False:
-                    continue
-                if any(
-                    meta.get(flag) is True
-                    for flag in ("swap", "future", "option", "contract", "linear", "inverse")
-                ):
-                    continue
-                market_type = meta.get("type")
-                if market_type is not None and str(market_type).lower() != "spot":
-                    continue
-                if "spot" in meta and meta.get("spot") is not True:
-                    continue
+            # Require positive, unambiguous spot market metadata.
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("active") is False:
+                continue
+            if any(
+                meta.get(flag) is True
+                for flag in ("swap", "future", "option", "contract", "linear", "inverse")
+            ):
+                continue
+            market_type = meta.get("type")
+            spot_flag = meta.get("spot")
+            if market_type is not None and str(market_type).lower() != "spot":
+                continue
+            if spot_flag is False:
+                continue
+            is_explicit_spot = (spot_flag is True) or (
+                market_type is not None and str(market_type).lower() == "spot"
+            )
+            if not is_explicit_spot:
+                continue
             spot_symbols.append(sym.strip().upper())
 
         return tuple(sorted(set(spot_symbols))) if spot_symbols else None
