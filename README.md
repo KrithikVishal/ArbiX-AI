@@ -235,12 +235,19 @@ pytest -m integration -v
 
 ---
 
-## Paper Trading Architecture (Milestone 6.0)
+## Paper Trading Architecture & Simulated Execution (Milestones 6.0–6.1)
 
-- **Modules:** `app/trading/exceptions.py`, `app/trading/config.py` (`PaperTradingConfig`), `app/trading/models.py` (`PaperOrder`, `PaperFill`, `PaperExecution`, `ExecutionSummary`), `app/trading/engine.py` (`PaperExecutionRequest`, `PaperTradingEngine`).
-- **Separation of concerns:** Opportunity detection (`app/strategies/`), pre-trade risk approval (`app/risk/`), and offline paper execution (`app/trading/`) are strictly decoupled. `PaperTradingEngine` requires both `PaperTradingConfig(enabled=True, starting_balance=...)` and an approved risk or portfolio screening decision before it can be initialized.
-- **Offline-only scope:** Uses finite `Decimal` values, timezone-aware UTC timestamps, and immutable Pydantic v2 records. No exchange credentials, API keys, wallets, deposits, withdrawals, transfers, or live order-placement calls are permitted.
-- **Milestone 6.0 vs. Milestone 6.1:** Milestone 6.0 provides the typed execution models, configuration, exception hierarchy, and engine interface **only** — no order-book matching, simulated fills, balance mutation, or persistence occurs yet. `build_orders()`, `execute()`, and `summarize()` raise `NotImplementedError` pending Milestone 6.1 implementation and review.
+- **Modules:** `app/trading/exceptions.py`, `app/trading/config.py` (`PaperTradingConfig`), `app/trading/models.py` (`PaperOrder`, `PaperFill`, `PaperExecution`, `ExecutionSummary`), `app/trading/fees.py` (`ExecutionFeeCalculator`), `app/trading/matcher.py` (`LiquidityLedger`, `OrderBookMatcher`, `OrderMatchResult`), `app/trading/engine.py` (`PaperExecutionRequest`, `PaperTradingEngine`).
+- **Separation of concerns:** Opportunity detection (`app/strategies/`), pre-trade risk approval (`app/risk/`), and offline paper execution (`app/trading/`) are strictly decoupled. `PaperTradingEngine` requires both `PaperTradingConfig(enabled=True, starting_balance=...)` and an approved risk or portfolio screening decision before it can be initialized or execute orders.
+- **Offline-only scope:** Uses finite `Decimal` arithmetic, timezone-aware UTC timestamps, and deeply immutable Pydantic v2 records (`MappingProxyType` for summary currency maps). No exchange credentials, API keys, wallets, deposits, withdrawals, transfers, or live order-placement calls are permitted.
+- **Matching algorithm (`LiquidityLedger` + `OrderBookMatcher`):**
+  - Validates order-book snapshots via `MarketDataValidator` (rejects stale, crossed, duplicate, empty, or mismatched-identity books).
+  - Clones validated levels into an isolated in-memory `LiquidityLedger` per `execute()` run so input snapshots are never mutated and separate simulations never share liquidity. Multiple orders on the same `(exchange, symbol)` within one simulation share the same ledger.
+  - Buy market orders consume asks lowest-to-highest; sell market orders consume bids highest-to-lowest. All validations (partial-fill policy, fee configuration, slippage limit) run before committing any liquidity decrement.
+- **Partial-fill behavior:** Controlled by `PaperTradingConfig.allow_partial_fills`. When `True`, available liquidity fills partially (`partially_filled`) or completely (`filled`); zero liquidity rejects (`rejected`). When `False`, insufficient liquidity rejects the order without consuming any liquidity.
+- **Fee conventions (`ExecutionFeeCalculator`):** Supports `fee_mode="exchange_configured"` (via `FeeSchedule`) and `fee_mode="fixed_rate"` (via explicit `fixed_fee_rate`). Never falls back to zero fees when missing or invalid. Applied exactly once per fill in the output asset (`BASE` for spot buys, `QUOTE` for spot sells).
+- **Slippage convention:** Supports `slippage_mode="order_book_only"` and `slippage_mode="fixed_adverse_slippage"` (applied once adversely: buys higher, sells lower; prices must remain finite and positive). Slippage percentage is measured against top-of-book executable price (best ask for buys, best bid for sells) using volume-weighted average execution price (VWAP). Exceeding `max_execution_slippage_percent` rejects the order without consuming liquidity.
+- **Scope boundary (Milestone 6.2+ deferred):** Milestone 6.1 simulates execution only — no starting-balance allocation, asset inventory accounting, position tracking, realized P&L, portfolio balance mutation, or database persistence is implemented yet.
 
 ---
 

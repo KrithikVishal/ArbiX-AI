@@ -50,11 +50,26 @@ class PaperTradingConfig(BaseModel):
     )
     fee_mode: FeeMode = Field(
         default="exchange_configured",
-        description="Fee calculation mode to be applied in Milestone 6.1.",
+        description="Fee calculation mode applied during simulated execution.",
+    )
+    fixed_fee_rate: Decimal | None = Field(
+        default=None,
+        description=(
+            "Explicit taker fee fraction in [0, 1) used when fee_mode='fixed_rate'. "
+            "Must be supplied at execution time if fee_mode='fixed_rate'."
+        ),
     )
     slippage_mode: SlippageMode = Field(
         default="order_book_only",
-        description="Slippage simulation mode to be applied in Milestone 6.1.",
+        description="Slippage simulation mode applied during simulated execution.",
+    )
+    fixed_adverse_slippage_percent: Decimal | None = Field(
+        default=None,
+        description=(
+            "Explicit adverse slippage percentage in [0, 100] used when "
+            "slippage_mode='fixed_adverse_slippage'. Must be supplied at execution time "
+            "if slippage_mode='fixed_adverse_slippage'."
+        ),
     )
     max_order_book_age_seconds: int = Field(
         default=15,
@@ -68,7 +83,7 @@ class PaperTradingConfig(BaseModel):
     )
     allow_partial_fills: bool = Field(
         default=False,
-        description="Whether partial order fills will be permitted in Milestone 6.1.",
+        description="Whether partial order fills are permitted during simulated execution.",
     )
     simulation_seed: int | None = Field(
         default=None,
@@ -115,6 +130,28 @@ class PaperTradingConfig(BaseModel):
         if dec < Decimal("0") or dec > Decimal("100"):
             raise ValueError(
                 f"max_execution_slippage_percent must be in range [0, 100], got {dec}."
+            )
+        return dec
+
+    @field_validator("fixed_fee_rate", mode="before")
+    @classmethod
+    def validate_fixed_fee_rate(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        dec = _to_finite_decimal(value, "fixed_fee_rate")
+        if dec < Decimal("0") or dec >= Decimal("1"):
+            raise ValueError(f"fixed_fee_rate must be in range [0, 1), got {dec}.")
+        return dec
+
+    @field_validator("fixed_adverse_slippage_percent", mode="before")
+    @classmethod
+    def validate_fixed_adverse_slippage_percent(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        dec = _to_finite_decimal(value, "fixed_adverse_slippage_percent")
+        if dec < Decimal("0") or dec > Decimal("100"):
+            raise ValueError(
+                f"fixed_adverse_slippage_percent must be in range [0, 100], got {dec}."
             )
         return dec
 

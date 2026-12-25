@@ -1,36 +1,39 @@
-"""Architectural interface for the offline ArbiX AI paper-trading engine.
+"""Offline paper-trading execution engine for ArbiX AI (Milestone 6.1).
 
-Milestone 6.0 scope:
-    This module establishes configuration validation, risk-approval gating,
-    and the typed interface for future paper-execution logic. It does NOT
-    execute orders, match against order books, mutate balances, or modify
-    opportunities.
+Orchestrates deterministic simulated market-order execution against validated
+order-book snapshots using an isolated in-memory ``LiquidityLedger`` per run.
 
-Planned Milestone 6.1 responsibilities:
-    - ``build_orders``: translate an approved opportunity into ``PaperOrder`` records.
-    - ``execute``: simulate depth-aware fills against validated market snapshots
-      using configured fee and slippage modes, producing a ``PaperExecution``.
-    - ``summarize``: aggregate executions into an ``ExecutionSummary``.
+Scope boundary:
+    - Execution simulation only (orders, fills, fees, slippage, summary).
+    - No starting-balance allocation, inventory accounting, position tracking,
+      realized P&L, database persistence, or live exchange calls.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Union
+from decimal import Decimal
+from typing import Mapping, Sequence, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.data.models import _normalize_utc_timestamp
+from app.data.models import OrderBookSnapshot, _normalize_utc_timestamp
+from app.data.validator import MarketDataValidator
+from app.risk.fees import FeeSchedule
 from app.risk.integration import EvaluatedOpportunity
 from app.risk.models import RiskAssessment
 from app.risk.portfolio_models import PortfolioCandidateResult, PortfolioRiskResult
+from app.strategies.opportunity import CrossExchangeOpportunity, TriangularOpportunity
 from app.trading.config import PaperTradingConfig
 from app.trading.exceptions import (
+    ExecutionValidationError,
     InvalidExecutionRequestError,
     PaperTradingDisabledError,
     RiskApprovalRequiredError,
 )
-from app.trading.models import ExecutionSummary, PaperExecution, PaperOrder
+from app.trading.fees import ExecutionFeeCalculator, parse_spot_symbol
+from app.trading.matcher import LiquidityLedger, OrderBookMatcher
+from app.trading.models import ExecutionSummary, PaperExecution, PaperFill, PaperOrder
 
 RiskDecisionInput = Union[
     RiskAssessment,
@@ -39,9 +42,14 @@ RiskDecisionInput = Union[
     PortfolioRiskResult,
 ]
 
+OrderBookInput = Union[
+    Sequence[OrderBookSnapshot],
+    Mapping[tuple[str, str], OrderBookSnapshot],
+]
+
 
 class PaperExecutionRequest(BaseModel):
-    """Typed, immutable request passed to Milestone 6.1 execution methods."""
+    """Typed, immutable request passed to ``PaperTradingEngine`` execution methods."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
@@ -123,16 +131,25 @@ def _extract_approved_assessment(risk_decision: object) -> RiskAssessment | None
     )
 
 
+def _extract_opportunity(
+    risk_decision: RiskDecisionInput,
+) -> CrossExchangeOpportunity | TriangularOpportunity | None:
+    if isinstance(risk_decision, (EvaluatedOpportunity, PortfolioCandidateResult)):
+        return risk_decision.opportunity
+    return None
+
+
 class PaperTradingEngine:
-    """Offline paper-trading engine interface (Milestone 6.0 foundation).
+    """Offline paper-trading execution engine (Milestone 6.1).
 
     Construction enforces two mandatory safety gates:
     1. ``config.enabled`` must be explicitly ``True``.
     2. ``risk_decision`` must represent an approved individual risk evaluation
        or portfolio screening decision.
 
-    No orders are executed, no balances are mutated, and no input objects are
-    modified during initialization.
+    All executions are deterministic, strictly offline, and use isolated
+    ``LiquidityLedger`` instances so input snapshots, opportunities, and risk
+    assessments are never mutated.
     """
 
     def __init__(
@@ -140,8 +157,11 @@ class PaperTradingEngine:
         config: PaperTradingConfig,
         risk_decision: RiskDecisionInput,
         *,
-        market_snapshot: object | None = None,
+        market_snapshot: OrderBookInput | None = None,
         portfolio_account: object | None = None,
+        fee_schedule: FeeSchedule | None = None,
+        fixed_fee_rate: Decimal | None = None,
+        fixed_adverse_slippage_percent: Decimal | None = None,
     ) -> None:
         if not isinstance(config, PaperTradingConfig):
             raise InvalidExecutionRequestError(
@@ -160,6 +180,15 @@ class PaperTradingEngine:
         self._risk_assessment = approved_assessment
         self._market_snapshot = market_snapshot
         self._portfolio_account = portfolio_account
+        self._fee_schedule = fee_schedule
+        self._fixed_fee_rate = (
+            fixed_fee_rate if fixed_fee_rate is not None else config.fixed_fee_rate
+        )
+        self._fixed_adverse_slippage_percent = (
+            fixed_adverse_slippage_percent
+            if fixed_adverse_slippage_percent is not None
+            else config.fixed_adverse_slippage_percent
+        )
 
     @property
     def config(self) -> PaperTradingConfig:
@@ -177,32 +206,298 @@ class PaperTradingEngine:
         return self._risk_assessment
 
     @property
-    def market_snapshot(self) -> object | None:
-        """Optional future dependency for offline market-data snapshots (Milestone 6.1)."""
+    def market_snapshot(self) -> OrderBookInput | None:
+        """Optional offline order-book snapshot mapping or sequence."""
         return self._market_snapshot
 
     @property
     def portfolio_account(self) -> object | None:
-        """Optional future dependency for paper portfolio accounting (Milestone 6.1)."""
+        """Optional future dependency for paper portfolio accounting (Milestone 6.2)."""
         return self._portfolio_account
 
+    def _build_matcher(self) -> OrderBookMatcher:
+        fee_calc = ExecutionFeeCalculator(
+            self._config.fee_mode,
+            fee_schedule=self._fee_schedule,
+            fixed_fee_rate=self._fixed_fee_rate,
+        )
+        return OrderBookMatcher(
+            self._config,
+            fee_calc,
+            fixed_adverse_slippage_percent=self._fixed_adverse_slippage_percent,
+        )
+
     def build_orders(self, request: PaperExecutionRequest) -> tuple[PaperOrder, ...]:
-        """Translate an approved execution request into simulated orders.
+        """Translate an approved execution request into deterministic ``PaperOrder`` records."""
+        if not isinstance(request, PaperExecutionRequest):
+            raise InvalidExecutionRequestError(
+                f"request must be a PaperExecutionRequest, got {type(request).__name__}."
+            )
+        _extract_approved_assessment(request.risk_decision)
 
-        Milestone 6.1 responsibility: not implemented in Milestone 6.0.
+        opportunity = _extract_opportunity(request.risk_decision)
+        if opportunity is None:
+            raise InvalidExecutionRequestError(
+                "build_orders requires an EvaluatedOpportunity or PortfolioCandidateResult "
+                "containing concrete opportunity legs."
+            )
+
+        ts = request.requested_at
+        if isinstance(opportunity, CrossExchangeOpportunity):
+            buy_qty = opportunity.gross_base_quantity
+            sell_qty = opportunity.sell_base_quantity or opportunity.net_base_quantity
+            if buy_qty is None or buy_qty <= Decimal("0"):
+                raise InvalidExecutionRequestError(
+                    "CrossExchangeOpportunity lacks a positive gross_base_quantity."
+                )
+            if sell_qty is None or sell_qty <= Decimal("0"):
+                raise InvalidExecutionRequestError(
+                    "CrossExchangeOpportunity lacks a positive sell_base_quantity/net_base_quantity."
+                )
+            return (
+                PaperOrder(
+                    order_id=f"{request.opportunity_id}-leg-1",
+                    opportunity_id=request.opportunity_id,
+                    exchange_id=opportunity.buy_exchange,
+                    symbol=opportunity.symbol,
+                    side="buy",
+                    order_type="market",
+                    requested_quantity=buy_qty,
+                    status="pending",
+                    created_at=ts,
+                    updated_at=ts,
+                ),
+                PaperOrder(
+                    order_id=f"{request.opportunity_id}-leg-2",
+                    opportunity_id=request.opportunity_id,
+                    exchange_id=opportunity.sell_exchange,
+                    symbol=opportunity.symbol,
+                    side="sell",
+                    order_type="market",
+                    requested_quantity=sell_qty,
+                    status="pending",
+                    created_at=ts,
+                    updated_at=ts,
+                ),
+            )
+
+        # TriangularOpportunity
+        if not opportunity.legs:
+            raise InvalidExecutionRequestError(
+                "TriangularOpportunity contains no conversion legs to build orders from."
+            )
+        orders: list[PaperOrder] = []
+        for idx, leg in enumerate(opportunity.legs, start=1):
+            base, _quote = parse_spot_symbol(leg.symbol)
+            if leg.input_asset.upper() == base:
+                side = "sell"
+                qty = leg.executed_input_amount
+            else:
+                side = "buy"
+                qty = leg.gross_output_amount
+            if qty <= Decimal("0"):
+                raise InvalidExecutionRequestError(
+                    f"Triangular leg {idx} ({leg.symbol}) has non-positive quantity {qty}."
+                )
+            orders.append(
+                PaperOrder(
+                    order_id=f"{request.opportunity_id}-leg-{idx}",
+                    opportunity_id=request.opportunity_id,
+                    exchange_id=opportunity.exchange,
+                    symbol=leg.symbol,
+                    side=side,
+                    order_type="market",
+                    requested_quantity=qty,
+                    status="pending",
+                    created_at=ts,
+                    updated_at=ts,
+                )
+            )
+        return tuple(orders)
+
+    def execute(
+        self,
+        request: PaperExecutionRequest,
+        *,
+        order_books: OrderBookInput | None = None,
+        orders: Sequence[PaperOrder] | None = None,
+        execution_id: str | None = None,
+        executed_at: datetime | None = None,
+    ) -> PaperExecution:
+        """Simulate offline order-book execution for an approved request."""
+        if not self._config.enabled:
+            raise PaperTradingDisabledError("Paper trading is disabled.")
+        if not isinstance(request, PaperExecutionRequest):
+            raise InvalidExecutionRequestError(
+                f"request must be a PaperExecutionRequest, got {type(request).__name__}."
+            )
+
+        assessment = _extract_approved_assessment(request.risk_decision)
+        if assessment is None:
+            raise InvalidExecutionRequestError(
+                "execute requires a single approved opportunity decision "
+                "(RiskAssessment, EvaluatedOpportunity, or PortfolioCandidateResult)."
+            )
+
+        exec_ts = (
+            _normalize_utc_timestamp(executed_at)
+            if executed_at is not None
+            else request.requested_at
+        )
+        if exec_ts < request.requested_at:
+            raise InvalidExecutionRequestError(
+                f"executed_at ({exec_ts.isoformat()}) cannot precede "
+                f"request.requested_at ({request.requested_at.isoformat()})."
+            )
+
+        books = order_books if order_books is not None else self._market_snapshot
+        if books is None:
+            raise InvalidExecutionRequestError(
+                "order_books must be provided to execute() or configured on PaperTradingEngine."
+            )
+
+        target_orders = (
+            tuple(orders) if orders is not None else self.build_orders(request)
+        )
+        if not target_orders:
+            raise InvalidExecutionRequestError("At least one order is required to execute.")
+
+        seen_order_ids: set[str] = set()
+        for order in target_orders:
+            if not isinstance(order, PaperOrder):
+                raise InvalidExecutionRequestError(
+                    f"Expected PaperOrder, got {type(order).__name__}."
+                )
+            if order.order_id in seen_order_ids:
+                raise InvalidExecutionRequestError(
+                    f"Duplicate order_id '{order.order_id}' in execution request."
+                )
+            if order.opportunity_id != request.opportunity_id:
+                raise InvalidExecutionRequestError(
+                    f"Order '{order.order_id}' opportunity_id '{order.opportunity_id}' "
+                    f"does not match request.opportunity_id '{request.opportunity_id}'."
+                )
+            if order.created_at < request.requested_at:
+                raise InvalidExecutionRequestError(
+                    f"Order '{order.order_id}' created_at cannot precede request.requested_at."
+                )
+            seen_order_ids.add(order.order_id)
+
+        validator = MarketDataValidator(
+            max_age_seconds=self._config.max_order_book_age_seconds
+        )
+        # Fresh, isolated ledger per execute() call.
+        ledger = LiquidityLedger(books, validator=validator, now=exec_ts)
+        matcher = self._build_matcher()
+
+        resulting_orders: list[PaperOrder] = []
+        all_fills: list[PaperFill] = []
+        failure_reasons: list[str] = []
+
+        for order in target_orders:
+            match = matcher.match_order(order, ledger, executed_at=exec_ts)
+            resulting_orders.append(match.order)
+            all_fills.extend(match.fills)
+            if match.failure_reason:
+                failure_reasons.append(match.failure_reason)
+
+        statuses = [o.status for o in resulting_orders]
+        if all(s == "filled" for s in statuses):
+            exec_status = "completed"
+            completed_at: datetime | None = exec_ts
+            exec_failures: tuple[str, ...] = ()
+        elif any(s == "partially_filled" for s in statuses) and not failure_reasons:
+            exec_status = "partially_executed"
+            completed_at = None
+            exec_failures = ()
+        else:
+            # Terminal failure: convert any lingering active orders to cancelled
+            # so PaperExecution invariants hold cleanly without fabricating fills.
+            final_orders: list[PaperOrder] = []
+            for order in resulting_orders:
+                if order.status in ("pending", "partially_filled"):
+                    final_orders.append(
+                        order.model_copy(
+                            update={"status": "cancelled", "updated_at": exec_ts}
+                        )
+                    )
+                else:
+                    final_orders.append(order)
+            resulting_orders = final_orders
+            exec_status = "failed"
+            completed_at = exec_ts
+            exec_failures = (
+                tuple(failure_reasons)
+                if failure_reasons
+                else ("EXECUTION_INCOMPLETE",)
+            )
+
+        exec_id = (
+            execution_id.strip()
+            if isinstance(execution_id, str) and execution_id.strip()
+            else f"exec-{request.opportunity_id}"
+        )
+        return PaperExecution(
+            execution_id=exec_id,
+            opportunity_id=request.opportunity_id,
+            risk_assessment=assessment,
+            orders=tuple(resulting_orders),
+            fills=tuple(all_fills),
+            status=exec_status,
+            started_at=request.requested_at,
+            completed_at=completed_at,
+            failure_reasons=exec_failures,
+        )
+
+    def summarize(self, executions: Sequence[PaperExecution]) -> ExecutionSummary:
+        """Aggregate paper execution records into a deeply immutable ``ExecutionSummary``.
+
+        Reports execution counts, filled quantities, fees by currency, and
+        executed notionals by quote currency. Does NOT report portfolio P&L or
+        capital availability.
         """
-        raise NotImplementedError("Paper order construction will be implemented in Milestone 6.1.")
+        if isinstance(executions, (str, bytes)) or not isinstance(executions, Sequence):
+            raise ExecutionValidationError(
+                "executions must be a sequence of PaperExecution records."
+            )
 
-    def execute(self, request: PaperExecutionRequest) -> PaperExecution:
-        """Simulate offline order-book execution for an approved request.
+        completed = 0
+        failed = 0
+        partially_executed = 0
+        total_filled = Decimal("0")
+        fees_by_currency: dict[str, Decimal] = {}
+        notional_by_quote: dict[str, Decimal] = {}
 
-        Milestone 6.1 responsibility: not implemented in Milestone 6.0.
-        """
-        raise NotImplementedError("Paper order execution will be implemented in Milestone 6.1.")
+        for execution in executions:
+            if not isinstance(execution, PaperExecution):
+                raise ExecutionValidationError(
+                    f"Expected PaperExecution, got {type(execution).__name__}."
+                )
+            if execution.status == "completed":
+                completed += 1
+            elif execution.status == "failed":
+                failed += 1
+            elif execution.status == "partially_executed":
+                partially_executed += 1
 
-    def summarize(self, executions: tuple[PaperExecution, ...]) -> ExecutionSummary:
-        """Aggregate paper execution records into an ``ExecutionSummary``.
+            for fill in execution.fills:
+                total_filled += fill.filled_quantity
+                fee_ccy = fill.fee_currency.upper()
+                fees_by_currency[fee_ccy] = (
+                    fees_by_currency.get(fee_ccy, Decimal("0")) + fill.fee_amount
+                )
+                _base, quote = parse_spot_symbol(fill.symbol)
+                notional = fill.filled_quantity * fill.fill_price
+                notional_by_quote[quote] = (
+                    notional_by_quote.get(quote, Decimal("0")) + notional
+                )
 
-        Milestone 6.1 responsibility: not implemented in Milestone 6.0.
-        """
-        raise NotImplementedError("Execution summary aggregation will be implemented in Milestone 6.1.")
+        return ExecutionSummary(
+            execution_count=len(executions),
+            completed_count=completed,
+            failed_count=failed,
+            partially_executed_count=partially_executed,
+            total_filled_quantity=total_filled,
+            total_fees_by_currency=fees_by_currency,
+            total_notional_by_quote_currency=notional_by_quote,
+        )
