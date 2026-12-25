@@ -1,0 +1,465 @@
+"""Comprehensive offline tests for Milestone 6.3 durable SQLite persistence and recovery."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from app.data.models import OrderBookLevel, OrderBookSnapshot
+from app.database import (
+    DatabaseConnection,
+    ExecutionRepository,
+    IdempotencyConflictError,
+    LedgerRepository,
+    Migration,
+    PersistenceError,
+    PersistenceService,
+    PortfolioRepository,
+    RecoveryError,
+    SCHEMA_VERSION_1,
+    datetime_to_utc_text,
+    decimal_to_text,
+    get_current_schema_version,
+    run_migrations,
+    text_to_decimal,
+    text_to_utc_datetime,
+)
+from app.risk.engine import RiskEngine
+from app.risk.fees import FeeSchedule
+from app.risk.integration import evaluate_opportunity
+from app.risk.models import RiskContext
+from app.risk.policy import RiskPolicy
+from app.strategies.opportunity import CrossExchangeOpportunity
+from app.trading.config import PaperTradingConfig
+from app.trading.engine import PaperExecutionRequest
+from app.trading.models import PaperOrder
+from app.trading.portfolio import PortfolioLedger
+
+
+def _now() -> datetime:
+    return datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _cross_eval(ts: datetime | None = None):
+    ref = ts or _now()
+    opp = CrossExchangeOpportunity(
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        buy_exchange="binance",
+        sell_exchange="kraken",
+        requested_quote_amount=Decimal("600"),
+        quote_amount_spent=Decimal("600"),
+        gross_base_quantity=Decimal("0.01"),
+        net_base_quantity=Decimal("0.00999"),
+        sell_base_quantity=Decimal("0.00999"),
+        net_profit=Decimal("15"),
+        net_return_percent=Decimal("2.50"),
+        data_freshness_status="fresh",
+        constraints_status="passed",
+        capital_availability_status="available",
+        is_mathematically_profitable=True,
+        execution_eligibility="eligible",
+        detection_timestamp=ref,
+    )
+    policy = RiskPolicy(
+        currency="USDT",
+        max_trade_notional=Decimal("1000"),
+        max_daily_loss=Decimal("50"),
+        max_open_exposure=Decimal("1000"),
+        min_net_profit=Decimal("5"),
+        min_net_return_percent=Decimal("0.50"),
+    )
+    ctx = RiskContext(currency="USDT", daily_pnl=Decimal("0"), open_exposure=Decimal("0"))
+    return evaluate_opportunity(opp, RiskEngine(policy), ctx, now=ref)
+
+
+def _books(
+    ts: datetime,
+    *,
+    binance_ask_qty: str = "1",
+    kraken_bid_qty: str = "1",
+) -> list[OrderBookSnapshot]:
+    return [
+        OrderBookSnapshot(
+            exchange="binance",
+            symbol="BTC/USDT",
+            bids=(OrderBookLevel(price=Decimal("59900"), quantity=Decimal("1")),),
+            asks=(OrderBookLevel(price=Decimal("60000"), quantity=Decimal(binance_ask_qty)),),
+            timestamp=ts,
+        ),
+        OrderBookSnapshot(
+            exchange="kraken",
+            symbol="BTC/USDT",
+            bids=(OrderBookLevel(price=Decimal("61500"), quantity=Decimal(kraken_bid_qty)),),
+            asks=(OrderBookLevel(price=Decimal("61600"), quantity=Decimal("1")),),
+            timestamp=ts,
+        ),
+    ]
+
+
+def _cfg(*, allow_partial: bool = False) -> PaperTradingConfig:
+    return PaperTradingConfig(
+        enabled=True,
+        starting_balance=Decimal("1000"),
+        base_currency="USDT",
+        fee_mode="exchange_configured",
+        max_execution_slippage_percent=Decimal("1.0"),
+        allow_partial_fills=allow_partial,
+    )
+
+
+def _fees() -> FeeSchedule:
+    return FeeSchedule(
+        exchange_taker_fees={"binance": Decimal("0.001"), "kraken": Decimal("0.002")}
+    )
+
+
+class TestSerializationPrecision:
+    @pytest.mark.parametrize(
+        "value",
+        [
+            Decimal("0.000000000000123456789"),
+            Decimal("60060.060060060060060060"),
+            Decimal("999999999999.123456789"),
+            Decimal("0"),
+            Decimal("-42.000000000000000001"),
+        ],
+    )
+    def test_decimal_text_round_trip_is_exact(self, value: Decimal) -> None:
+        encoded = decimal_to_text(value)
+        assert isinstance(encoded, str)
+        decoded = text_to_decimal(encoded)
+        assert decoded == value
+        assert str(decoded) == str(value)
+
+    def test_timestamp_utc_round_trip(self) -> None:
+        ist = timezone(timedelta(hours=5, minutes=30))
+        dt = datetime(2026, 12, 25, 17, 30, 15, 123456, tzinfo=ist)
+        encoded = datetime_to_utc_text(dt)
+        decoded = text_to_utc_datetime(encoded)
+        assert decoded.tzinfo == timezone.utc
+        assert decoded == dt.astimezone(timezone.utc)
+
+
+class TestMigrations:
+    def test_initializes_schema_and_rolls_back_failed_migration(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "mig.db"
+        with DatabaseConnection(db_path) as db:
+            applied = run_migrations(db)
+            assert applied == [SCHEMA_VERSION_1]
+            assert get_current_schema_version(db.connect()) == SCHEMA_VERSION_1
+            # Re-running is idempotent
+            assert run_migrations(db) == []
+
+            def _failing_v2(conn: sqlite3.Connection) -> None:
+                conn.execute("CREATE TABLE temp_should_rollback (id INTEGER PRIMARY KEY);")
+                raise RuntimeError("boom during migration")
+
+            bad_mig = (
+                Migration(
+                    version=2,
+                    description="failing migration",
+                    apply=_failing_v2,
+                ),
+            )
+            with pytest.raises(RuntimeError, match="boom"):
+                run_migrations(db, migrations=bad_mig)
+
+            assert get_current_schema_version(db.connect()) == SCHEMA_VERSION_1
+            table = db.connect().execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='temp_should_rollback';"
+            ).fetchone()
+            assert table is None
+
+
+class TestPersistenceAndRecovery:
+    def test_persists_high_precision_portfolio_and_recovers_after_restart(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "arbix_test.db"
+        ts = _now()
+        tiny = Decimal("0.000000000000123456789")
+        huge = Decimal("999999999999.123456789")
+
+        with DatabaseConnection(db_path) as db:
+            svc = PersistenceService(db)
+            svc.initialize()
+            ledger = PortfolioLedger(
+                "p-restart",
+                {
+                    "binance": {"USDT": huge, "BTC": tiny},
+                    "kraken": {"BTC": Decimal("0.05")},
+                },
+                created_at=ts,
+            )
+            # Also reserve funds to verify active reservation recovery
+            reserve_order = PaperOrder(
+                order_id="res-ord-1",
+                opportunity_id="opp-res",
+                exchange_id="binance",
+                symbol="BTC/USDT",
+                side="buy",
+                order_type="market",
+                requested_quantity=Decimal("0.001"),
+                status="pending",
+                created_at=ts,
+                updated_at=ts,
+            )
+            ledger.reserve_for_order(
+                reserve_order,
+                estimated_price=Decimal("60000"),
+                fee_rate=Decimal("0.001"),
+                execution_id="exec-res",
+                timestamp=ts,
+            )
+            svc.save_initial_portfolio(ledger)
+
+            # Execute a real simulated cross-exchange arbitrage
+            evaluated = _cross_eval(ts)
+            req = PaperExecutionRequest(
+                opportunity_id="opp-persist-1",
+                risk_decision=evaluated,
+                requested_at=ts,
+            )
+            exec_res, _state, replayed = svc.execute_and_persist(
+                config=_cfg(),
+                request=req,
+                live_ledger=ledger,
+                order_books=_books(ts),
+                execution_id="exec-persist-1",
+                executed_at=ts,
+                fee_schedule=_fees(),
+            )
+            assert exec_res.status == "completed"
+            assert replayed is False
+            before_state = ledger.export_internal_state()
+
+        # Reopen fresh connection (simulating process restart)
+        with DatabaseConnection(db_path) as db2:
+            svc2 = PersistenceService(db2)
+            recovered = svc2.load_portfolio("p-restart")
+            after_state = recovered.export_internal_state()
+
+            assert recovered.reconcile(checked_at=ts).is_reconciled is True
+            assert after_state["initial_balances"] == before_state["initial_balances"]
+            assert after_state["balances"] == before_state["balances"]
+            assert after_state["positions"] == before_state["positions"]
+            assert after_state["reservations"] == before_state["reservations"]
+            assert after_state["settled_fill_ids"] == before_state["settled_fill_ids"]
+            assert after_state["entry_seq"] == before_state["entry_seq"]
+            assert after_state["entries"] == before_state["entries"]
+            assert recovered.get_reserved_amount("res-ord-1") == Decimal("60.000")
+
+            loaded_exec = svc2.load_execution("p-restart", "exec-persist-1")
+            assert loaded_exec == exec_res
+            assert len(svc2.list_executions("p-restart")) == 1
+
+    def test_recover_after_partial_and_failed_with_exposure_executions(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "partial_fail.db"
+        ts = _now()
+
+        with DatabaseConnection(db_path) as db:
+            svc = PersistenceService(db)
+            svc.initialize()
+            ledger = PortfolioLedger(
+                "p-pf",
+                {"binance": {"USDT": Decimal("2000")}, "kraken": {"BTC": Decimal("0.05")}},
+                created_at=ts,
+            )
+            svc.save_initial_portfolio(ledger)
+
+            # 1) Partial execution
+            evaluated = _cross_eval(ts)
+            e_part, _, _ = svc.execute_and_persist(
+                config=_cfg(allow_partial=True),
+                request=PaperExecutionRequest(
+                    opportunity_id="opp-part", risk_decision=evaluated, requested_at=ts
+                ),
+                live_ledger=ledger,
+                order_books=_books(ts, binance_ask_qty="0.006", kraken_bid_qty="0.004"),
+                execution_id="exec-part",
+                executed_at=ts,
+                fee_schedule=_fees(),
+            )
+            assert e_part.status == "partially_executed"
+            assert e_part.execution_outcome == "partial_with_exposure"
+
+            # 2) Failed execution with actual first-leg fill
+            e_fail, _, _ = svc.execute_and_persist(
+                config=_cfg(allow_partial=False),
+                request=PaperExecutionRequest(
+                    opportunity_id="opp-fail", risk_decision=evaluated, requested_at=ts
+                ),
+                live_ledger=ledger,
+                order_books=_books(ts, binance_ask_qty="1", kraken_bid_qty="0.001"),
+                execution_id="exec-fail",
+                executed_at=ts,
+                fee_schedule=_fees(),
+            )
+            assert e_fail.status == "failed"
+            assert e_fail.execution_outcome == "failed_with_exposure"
+
+        with DatabaseConnection(db_path) as db2:
+            svc2 = PersistenceService(db2)
+            recovered = svc2.load_portfolio("p-pf")
+            assert recovered.reconcile(checked_at=ts).is_reconciled is True
+            assert len(svc2.list_executions("p-pf")) == 2
+
+    def test_recovery_rejects_corrupted_balance_or_missing_portfolio(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "corrupt.db"
+        ts = _now()
+        with DatabaseConnection(db_path) as db:
+            svc = PersistenceService(db)
+            svc.initialize()
+
+            with pytest.raises(RecoveryError, match="PORTFOLIO_NOT_FOUND"):
+                svc.load_portfolio("does-not-exist")
+
+            ledger = PortfolioLedger("p-c", {"binance": {"USDT": Decimal("100")}}, created_at=ts)
+            svc.save_initial_portfolio(ledger)
+            with db.transaction() as tx:
+                tx.execute(
+                    "UPDATE portfolio_balances SET total = '999', available = '999' WHERE portfolio_id = 'p-c';"
+                )
+            with pytest.raises(RecoveryError, match="RECOVERY_RECONCILIATION_FAILED"):
+                svc.load_portfolio("p-c")
+
+
+class TestIdempotency:
+    def test_identical_replay_returns_existing_without_double_settlement(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "idem.db"
+        ts = _now()
+        with DatabaseConnection(db_path) as db:
+            svc = PersistenceService(db)
+            svc.initialize()
+            ledger = PortfolioLedger(
+                "p-idem",
+                {"binance": {"USDT": Decimal("1000")}, "kraken": {"BTC": Decimal("0.02")}},
+                created_at=ts,
+            )
+            svc.save_initial_portfolio(ledger)
+            evaluated = _cross_eval(ts)
+            req = PaperExecutionRequest(
+                opportunity_id="opp-idem", risk_decision=evaluated, requested_at=ts
+            )
+
+            exec1, state1, replayed1 = svc.execute_and_persist(
+                config=_cfg(),
+                request=req,
+                live_ledger=ledger,
+                order_books=_books(ts),
+                execution_id="exec-idem-1",
+                executed_at=ts,
+                fee_schedule=_fees(),
+            )
+            assert replayed1 is False
+            bal_after_first = state1.balances["binance:USDT"].total
+            entries_after_first = len(ledger.entries)
+
+            # Retry identical execution_id and payload
+            exec2, state2, replayed2 = svc.execute_and_persist(
+                config=_cfg(),
+                request=req,
+                live_ledger=ledger,
+                order_books=_books(ts),
+                execution_id="exec-idem-1",
+                executed_at=ts,
+                fee_schedule=_fees(),
+            )
+            assert replayed2 is True
+            assert exec2 == exec1
+            assert state2.balances["binance:USDT"].total == bal_after_first
+            assert len(ledger.entries) == entries_after_first
+
+            # Conflicting payload with same execution_id must fail
+            with pytest.raises(IdempotencyConflictError, match="IDEMPOTENCY_CONFLICT"):
+                svc.execute_and_persist(
+                    config=_cfg(),
+                    request=PaperExecutionRequest(
+                        opportunity_id="opp-different", risk_decision=evaluated, requested_at=ts
+                    ),
+                    live_ledger=ledger,
+                    order_books=_books(ts),
+                    execution_id="exec-idem-1",
+                    executed_at=ts,
+                    fee_schedule=_fees(),
+                )
+            assert len(ledger.entries) == entries_after_first
+            assert ledger.reconcile(checked_at=ts).is_reconciled is True
+
+
+class TestAtomicRollbackOnDatabaseFailure:
+    @pytest.mark.parametrize(
+        "fail_stage",
+        [
+            "insert_execution",
+            "insert_entries",
+            "replace_balances",
+            "replace_positions",
+            "upsert_metadata",
+        ],
+    )
+    def test_injected_db_failure_rolls_back_and_leaves_live_ledger_unchanged(
+        self, tmp_path: Path, fail_stage: str
+    ) -> None:
+        db_path = tmp_path / f"fail_{fail_stage}.db"
+        ts = _now()
+        with DatabaseConnection(db_path) as db:
+            exec_repo = ExecutionRepository()
+            port_repo = PortfolioRepository()
+            ledger_repo = LedgerRepository()
+            svc = PersistenceService(
+                db,
+                execution_repo=exec_repo,
+                portfolio_repo=port_repo,
+                ledger_repo=ledger_repo,
+            )
+            svc.initialize()
+            ledger = PortfolioLedger(
+                "p-fail",
+                {"binance": {"USDT": Decimal("1000")}, "kraken": {"BTC": Decimal("0.02")}},
+                created_at=ts,
+            )
+            svc.save_initial_portfolio(ledger)
+            before_internal = ledger.export_internal_state()
+
+            class _Boom(PersistenceError):
+                pass
+
+            def _raise(*args: object, **kwargs: object) -> None:
+                raise _Boom(f"Injected failure at {fail_stage}")
+
+            if fail_stage == "insert_execution":
+                exec_repo.insert_execution = _raise  # type: ignore[method-assign]
+            elif fail_stage == "insert_entries":
+                ledger_repo.insert_entries = _raise  # type: ignore[method-assign]
+            elif fail_stage == "replace_balances":
+                port_repo.replace_balances = _raise  # type: ignore[method-assign]
+            elif fail_stage == "replace_positions":
+                port_repo.replace_positions = _raise  # type: ignore[method-assign]
+            elif fail_stage == "upsert_metadata":
+                port_repo.upsert_portfolio_metadata = _raise  # type: ignore[method-assign]
+
+            evaluated = _cross_eval(ts)
+            req = PaperExecutionRequest(
+                opportunity_id="opp-boom", risk_decision=evaluated, requested_at=ts
+            )
+            with pytest.raises(_Boom):
+                svc.execute_and_persist(
+                    config=_cfg(),
+                    request=req,
+                    live_ledger=ledger,
+                    order_books=_books(ts),
+                    execution_id="exec-boom",
+                    executed_at=ts,
+                    fee_schedule=_fees(),
+                )
+
+            # Live in-memory ledger is 100% untouched
+            assert ledger.export_internal_state() == before_internal
+            # DB has zero persisted execution/order/fill rows from the failed tx
+            assert svc.list_executions("p-fail") == []
+            assert ledger.reconcile(checked_at=ts).is_reconciled is True

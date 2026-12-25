@@ -21,6 +21,7 @@ env/
 data/*.db
 data/*.db-journal
 data/*.db-wal
+data/*.db-shm
 data/snapshots/*.json
 data/scans/*.json
 logs/*.log

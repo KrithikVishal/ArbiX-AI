@@ -1284,3 +1284,80 @@ class PortfolioLedger:
             position_quantities=MappingProxyType(pos_qty),
             reconciliation_status="reconciled" if report.is_reconciled else "failed",
         )
+
+    def export_internal_state(self) -> dict[str, object]:
+        """Export an isolated deep copy of internal ledger state for persistence staging."""
+        return {
+            "portfolio_id": self._portfolio_id,
+            "created_at": self._created_at,
+            "updated_at": self._updated_at,
+            "balances": dict(self._balances),
+            "initial_balances": dict(self._initial_balances),
+            "positions": dict(self._positions),
+            "reservations": dict(self._reservations),
+            "entries": list(self._entries),
+            "entry_ids": set(self._entry_ids),
+            "settled_fill_ids": set(self._settled_fill_ids),
+            "entry_seq": self._entry_seq,
+        }
+
+    def clone(self) -> "PortfolioLedger":
+        """Create an isolated working copy of this PortfolioLedger."""
+        return PortfolioLedger.from_persisted_state(
+            **self.export_internal_state(),  # type: ignore[arg-type]
+            require_reconciliation=False,
+        )
+
+    def apply_internal_state(self, state: Mapping[str, object]) -> None:
+        """Controlled, non-failing publication of a validated & DB-committed candidate state."""
+        self._portfolio_id = state["portfolio_id"]  # type: ignore[assignment]
+        self._created_at = state["created_at"]  # type: ignore[assignment]
+        self._updated_at = state["updated_at"]  # type: ignore[assignment]
+        self._balances = dict(state["balances"])  # type: ignore[arg-type]
+        self._initial_balances = dict(state["initial_balances"])  # type: ignore[arg-type]
+        self._positions = dict(state["positions"])  # type: ignore[arg-type]
+        self._reservations = dict(state["reservations"])  # type: ignore[arg-type]
+        self._entries = list(state["entries"])  # type: ignore[arg-type]
+        self._entry_ids = set(state["entry_ids"])  # type: ignore[arg-type]
+        self._settled_fill_ids = set(state["settled_fill_ids"])  # type: ignore[arg-type]
+        self._entry_seq = int(state["entry_seq"])  # type: ignore[arg-type]
+
+    @classmethod
+    def from_persisted_state(
+        cls,
+        *,
+        portfolio_id: str,
+        created_at: datetime,
+        updated_at: datetime,
+        balances: Mapping[tuple[str, str], PortfolioBalance],
+        initial_balances: Mapping[tuple[str, str], Decimal],
+        positions: Mapping[tuple[str, str], Position],
+        reservations: Mapping[str, tuple[str, str, Decimal]],
+        entries: Sequence[PortfolioLedgerEntry],
+        entry_ids: set[str] | None = None,
+        settled_fill_ids: set[str] | None = None,
+        entry_seq: int = 0,
+        require_reconciliation: bool = True,
+    ) -> "PortfolioLedger":
+        """Reconstruct a PortfolioLedger from persisted records and optionally reconcile."""
+        obj = cls.__new__(cls)
+        obj._portfolio_id = portfolio_id.strip()
+        obj._created_at = _normalize_utc_timestamp(created_at)
+        obj._updated_at = _normalize_utc_timestamp(updated_at)
+        obj._balances = dict(balances)
+        obj._initial_balances = dict(initial_balances)
+        obj._positions = dict(positions)
+        obj._reservations = dict(reservations)
+        obj._entries = list(entries)
+        obj._entry_ids = set(entry_ids) if entry_ids is not None else {e.entry_id for e in entries}
+        obj._settled_fill_ids = set(settled_fill_ids) if settled_fill_ids is not None else set()
+        obj._entry_seq = int(entry_seq)
+
+        if require_reconciliation:
+            report = obj.reconcile(checked_at=obj._updated_at)
+            if not report.is_reconciled:
+                raise ExecutionValidationError(
+                    f"RECOVERY_RECONCILIATION_FAILED: {'; '.join(report.issues)}"
+                )
+        return obj
+

@@ -265,7 +265,24 @@ pytest -m integration -v
   - Multi-leg executions validate and apply changes on a working copy and commit atomically; any failure leaves prior balances, positions, and ledger entries untouched.
 - **Average-cost P&L:** Positions are tracked independently per `(exchange_id, symbol)`. Realized P&L is computed in `quote_currency` when a long position is reduced or closed (`net_proceeds - closed_qty * average_entry_price`). Unrealized P&L uses fresh best-bid executable prices and rejects missing or stale valuation books (never treats missing prices as zero). Incomparable currencies are never summed into one arbitrary total.
 - **Reconciliation:** `PortfolioLedger.reconcile()` replays all ledger entries from zero and verifies exact equality with current `(total, available, reserved)`, `total == available + reserved`, no negative balances, no duplicate ledger IDs, and no duplicate fill settlements.
-- **Offline-only scope:** No database persistence, live trading, wallets, deposits, withdrawals, transfers, dashboard, or AI integration.
+- **Offline-only scope:** No live trading, wallets, deposits, withdrawals, transfers, dashboard, or AI integration.
+
+---
+
+## Durable Persistence & Recovery (Milestone 6.3)
+
+- **Modules:** `app/database/connection.py`, `app/database/schema.py`, `app/database/migrations.py`, `app/database/repositories/` (`ExecutionRepository`, `PortfolioRepository`, `LedgerRepository`), and `app/database/persistence_service.py` (`PersistenceService`). Importing `app.database` never opens or creates a database.
+- **Exact financial storage:** Uses Python's built-in `sqlite3` with `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL` (file DBs), and `PRAGMA synchronous = FULL`. All financial values (`Decimal`) are stored losslessly as `TEXT` (never `REAL`/float), and all timestamps are stored as normalized UTC ISO-8601 `TEXT`.
+- **Schema v1 tables:** `schema_migrations`, `portfolios`, `portfolio_initial_balances`, `portfolio_balances`, `portfolio_positions`, `portfolio_reservations`, `portfolio_settled_fills`, `executions`, `orders`, `fills`, `ledger_entries`.
+- **Configuration:** Uses `Settings.DATABASE_URL` (default `sqlite:///data/arbix_ai.db`; override via `DATABASE_URL` env var). Runtime DB, `-journal`, `-wal`, and `-shm` files are excluded in `.gitignore`. Persistence is opt-in so isolated unit tests create no database.
+- **Atomic prepare / validate / commit / publish:**
+  1. `PersistenceService.execute_and_persist()` clones `live_ledger` into an isolated `candidate_ledger`.
+  2. Simulation runs against `candidate_ledger`, and `candidate_ledger.reconcile()` must pass.
+  3. Execution, orders, fills, ledger entries, settled fills, balances, positions, reservations, and metadata are written inside one `BEGIN IMMEDIATE` SQLite transaction.
+  4. Only after `COMMIT` succeeds is `candidate_ledger` state published via `live_ledger.apply_internal_state()`. Any DB failure rolls back completely and leaves `live_ledger` untouched.
+- **Idempotency:** Each execution stores a deterministic SHA-256 `payload_digest`. Replaying the same `(portfolio_id, execution_id)` with an identical payload returns the existing persisted execution with `replayed=True` and performs no portfolio movements. Replaying with a conflicting payload raises `IdempotencyConflictError`.
+- **Restart recovery:** `PersistenceService.load_portfolio(portfolio_id)` restores metadata, initial balances, current balances, positions, active reservations, settled fill IDs, entry sequence, and full ledger history, then runs `reconcile()`. Missing portfolios or failed reconciliation raise `RecoveryError`.
+- **Tests:** Run `pytest -q tests/test_database_persistence.py` (or the full offline suite). Durable SQLite persistence records simulated paper executions only and is completely separate from live exchange connectivity.
 
 ---
 
