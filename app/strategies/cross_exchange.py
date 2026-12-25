@@ -114,7 +114,13 @@ def _evaluate_capital_availability(
                 "unverified",
                 f"INVALID_CAPITAL_BALANCE: Invalid exchange identifier {ex_key!r}.",
             )
-        normalized_exchanges[ex_key.strip().lower()] = ex_val
+        norm_ex = ex_key.strip().lower()
+        if norm_ex in normalized_exchanges:
+            return (
+                "unverified",
+                f"INVALID_CAPITAL_BALANCE: Duplicate normalized exchange identifier '{norm_ex}'.",
+            )
+        normalized_exchanges[norm_ex] = ex_val
 
     buy_raw = normalized_exchanges.get(buy_exchange)
     sell_raw = normalized_exchanges.get(sell_exchange)
@@ -140,7 +146,13 @@ def _evaluate_capital_availability(
                 "unverified",
                 f"INVALID_CAPITAL_BALANCE: Invalid asset identifier {asset_key!r} on '{buy_exchange}'.",
             )
-        buy_map[asset_key.strip().upper()] = asset_val
+        norm_asset = asset_key.strip().upper()
+        if norm_asset in buy_map:
+            return (
+                "unverified",
+                f"INVALID_CAPITAL_BALANCE: Duplicate normalized asset identifier '{norm_asset}' on '{buy_exchange}'.",
+            )
+        buy_map[norm_asset] = asset_val
 
     sell_map: dict[str, object] = {}
     for asset_key, asset_val in sell_raw.items():
@@ -149,7 +161,13 @@ def _evaluate_capital_availability(
                 "unverified",
                 f"INVALID_CAPITAL_BALANCE: Invalid asset identifier {asset_key!r} on '{sell_exchange}'.",
             )
-        sell_map[asset_key.strip().upper()] = asset_val
+        norm_asset = asset_key.strip().upper()
+        if norm_asset in sell_map:
+            return (
+                "unverified",
+                f"INVALID_CAPITAL_BALANCE: Duplicate normalized asset identifier '{norm_asset}' on '{sell_exchange}'.",
+            )
+        sell_map[norm_asset] = asset_val
 
     if quote_currency not in buy_map or base_currency not in sell_map:
         return (
