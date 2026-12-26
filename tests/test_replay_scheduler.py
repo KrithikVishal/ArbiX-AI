@@ -238,3 +238,148 @@ def test_non_monotonic_watermark_rejected() -> None:
     sched.pop_ready(t2)
     with pytest.raises(OrderingContradictionError, match="NON_MONOTONIC_WATERMARK"):
         sched.pop_ready(t1)
+
+
+def test_three_sessions_multiple_events_per_session_and_shuffled_determinism() -> None:
+    import random
+
+    ts = datetime(2026, 9, 1, 12, 0, 0, 500000, tzinfo=timezone.utc)
+    events = [
+        _env(exchange="binance", symbol="BTC/USDT", ing_ts=ts, session_id="sess-a", capture_seq=10, bid="60000", ask="60001"),
+        _env(exchange="binance", symbol="ETH/USDT", ing_ts=ts, session_id="sess-a", capture_seq=11, bid="3000", ask="3001"),
+        _env(exchange="kraken", symbol="BTC/USDT", ing_ts=ts, session_id="sess-b", capture_seq=2, bid="60002", ask="60003"),
+        _env(exchange="kraken", symbol="ETH/USDT", ing_ts=ts, session_id="sess-b", capture_seq=3, bid="3002", ask="3003"),
+        _env(exchange="coinbase", symbol="SOL/USDT", ing_ts=ts, session_id="sess-c", capture_seq=1, bid="150", ask="151"),
+        _env(exchange="coinbase", symbol="BTC/USDT", ing_ts=ts, session_id="sess-c", capture_seq=2, bid="60004", ask="60005"),
+    ]
+    expected_hashes = tuple(sorted({e.payload_sha256 for e in events}))
+    expected_sessions = ("sess-a", "sess-b", "sess-c")
+
+    baseline_order = None
+    baseline_ambig = None
+    rng = random.Random(42)
+    for _ in range(10):
+        shuffled = list(events)
+        rng.shuffle(shuffled)
+        sched = EventScheduler(availability_mode="arrival_time")
+        for item in shuffled:
+            sched.push(item)
+        # Must NOT emit a premature incomplete record before tie group is finalized.
+        assert sched.ambiguous_ordering_events() == ()
+        assert sched.total_ambiguity_events == 0
+
+        out = sched.drain()
+        order = [(e.event.collector_session_id, e.event.capture_sequence, e.payload_sha256) for e in out]
+        ambig = sched.ambiguous_ordering_events()
+
+        assert len(ambig) == 1
+        assert sched.total_ambiguity_events == 1
+        assert not sched.ambiguity_records_truncated
+        assert ambig[0].reason == "CROSS_SESSION_TIMESTAMP_TIE"
+        assert ambig[0].sessions == expected_sessions
+        assert ambig[0].payload_hashes == expected_hashes
+        assert not ambig[0].payload_hashes_truncated
+        assert sched.active_tie_group_count == 0
+
+        if baseline_order is None:
+            baseline_order = order
+            baseline_ambig = ambig
+        else:
+            assert order == baseline_order
+            assert ambig == baseline_ambig
+
+
+def test_three_venues_exchange_time_tie_aggregates_all_venues_and_hashes() -> None:
+    t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    t_ing = t0 + timedelta(seconds=1)
+    events = [
+        _env(exchange="coinbase", symbol="BTC/USDT", ing_ts=t_ing, ex_ts=t0, sequence_id=1, availability_mode="exchange_time", bid="60000", ask="60001"),
+        _env(exchange="binance", symbol="BTC/USDT", ing_ts=t_ing, ex_ts=t0, sequence_id=5, availability_mode="exchange_time", bid="60002", ask="60003"),
+        _env(exchange="kraken", symbol="BTC/USDT", ing_ts=t_ing, ex_ts=t0, sequence_id=2, availability_mode="exchange_time", bid="60004", ask="60005"),
+    ]
+    expected_hashes = tuple(sorted({e.payload_sha256 for e in events}))
+    sched = EventScheduler(availability_mode="exchange_time")
+    for item in events:
+        sched.push(item)
+    assert sched.ambiguous_ordering_events() == ()
+    sched.drain()
+
+    ambig = sched.ambiguous_ordering_events()
+    assert len(ambig) == 1
+    assert ambig[0].reason == "EXCHANGE_TIME_TIE"
+    assert ambig[0].sessions == ("binance:BTC/USDT", "coinbase:BTC/USDT", "kraken:BTC/USDT")
+    assert ambig[0].payload_hashes == expected_hashes
+    assert sched.active_tie_group_count == 0
+
+
+def test_ambiguity_retention_cap_and_payload_hash_cap_preserve_exact_counts() -> None:
+    base = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    sched = EventScheduler(
+        availability_mode="arrival_time",
+        max_retained_ambiguity_records=2,
+        max_payload_hashes_per_tie=2,
+    )
+    for i in range(5):
+        ts = base + timedelta(seconds=i)
+        sched.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=ts, session_id="s1", capture_seq=i + 1, bid=str(60000 + i), ask=str(60001 + i)))
+        sched.push(_env(exchange="kraken", symbol="BTC/USDT", ing_ts=ts, session_id="s2", capture_seq=i + 1, bid=str(60010 + i), ask=str(60011 + i)))
+        sched.push(_env(exchange="coinbase", symbol="BTC/USDT", ing_ts=ts, session_id="s3", capture_seq=i + 1, bid=str(60020 + i), ask=str(60021 + i)))
+    sched.drain()
+
+    assert sched.total_ambiguity_events == 5
+    assert sched.ambiguity_records_truncated is True
+    retained = sched.ambiguous_ordering_events()
+    assert len(retained) == 2
+    assert [r.effective_ts for r in retained] == [base, base + timedelta(seconds=1)]
+    for rec in retained:
+        assert rec.sessions == ("s1", "s2", "s3")
+        assert len(rec.payload_hashes) == 2
+        assert rec.payload_hashes_truncated is True
+
+
+def test_late_event_retention_cap_preserves_exact_total_count() -> None:
+    t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    wm = t0 + timedelta(seconds=100)
+    sched = EventScheduler(max_retained_late_records=3)
+    sched.pop_ready(wm)
+
+    for i in range(10):
+        late = _env(
+            exchange="binance",
+            symbol="BTC/USDT",
+            ing_ts=t0 + timedelta(seconds=i),
+            session_id="s-late",
+            capture_seq=i + 1,
+        )
+        assert sched.push(late) is False
+
+    assert sched.late_dropped_events == 10
+    assert sched.late_records_truncated is True
+    assert len(sched.late_event_records) == 3
+    assert [r.effective_ts for r in sched.late_event_records] == [
+        t0,
+        t0 + timedelta(seconds=1),
+        t0 + timedelta(seconds=2),
+    ]
+
+
+def test_long_stream_keeps_diagnostic_storage_bounded() -> None:
+    base = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    sched = EventScheduler(
+        availability_mode="arrival_time",
+        max_reorder_buffer_events=50,
+        max_reorder_window_ms=0,
+        max_retained_ambiguity_records=10,
+        max_retained_late_records=10,
+    )
+    for i in range(500):
+        ts = base + timedelta(seconds=i)
+        sched.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=ts, session_id="s1", capture_seq=i + 1, bid=str(60000 + i), ask=str(60001 + i)))
+        sched.push(_env(exchange="kraken", symbol="BTC/USDT", ing_ts=ts, session_id="s2", capture_seq=i + 1, bid=str(60010 + i), ask=str(60011 + i)))
+        ready = sched.pop_ready(ts)
+        assert len(ready) == 2
+
+    assert sched.active_tie_group_count == 0
+    assert sched.total_ambiguity_events == 500
+    assert sched.ambiguity_records_truncated is True
+    assert len(sched.ambiguous_ordering_events()) == 10

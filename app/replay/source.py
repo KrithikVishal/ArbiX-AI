@@ -7,6 +7,16 @@ Guarantees:
 - Tracks exact ``partition_relative_path``, ``logical_line_index``, and ``source_ordinal``.
 - Enforces ``max_event_bytes`` and ``max_active_symbols`` from ``ReplayLimits``.
 - Never silently skips malformed, corrupt, oversized, or timestamp-missing records.
+
+HistoricalDatasetStore.stream_events() reuse check (Milestone 10.2a.1):
+- ``HistoricalDatasetStore.stream_events()`` yields ``HistoricalEvent`` objects only and
+  does not expose ``partition_relative_path`` or ``logical_line_index`` (required by
+  ``ScheduledEnvelope`` and future checkpoint logical cursors).
+- Milestone 10.1 files are intentionally left unmodified. ``HistoricalDatasetSource``
+  reuses ``verify_integrity()``, ``_safe_dataset_dir()``, ``_safe_partition_path()``,
+  ``parse_strict_historical_json()``, ``validate_event_dict()``, and
+  ``compute_event_payload_sha256()`` directly while keeping the thin per-partition
+  sequential read loop here for exact cursor provenance.
 """
 
 from __future__ import annotations
