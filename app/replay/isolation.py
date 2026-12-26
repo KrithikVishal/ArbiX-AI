@@ -133,12 +133,22 @@ def _check_dir_ownership_and_mode(path: Path) -> os.stat_result:
     return st
 
 
+def _check_not_symlink(path: Path, label: str) -> None:
+    try:
+        flagged = is_reparse_or_symlink(path)
+    except OSError as exc:
+        raise ReplayIsolationError(
+            f"PATH_STAT_FAILED: cannot safely stat {label} '{path}' ({exc})."
+        ) from exc
+    if flagged:
+        raise ReplayIsolationError(
+            f"SYMLINK_REJECTED: {label} '{path}' cannot be a symlink or reparse point."
+        )
+
+
 def _check_no_symlinks_to(base_dir: Path, target: Path) -> None:
     """Reject symlinks/reparse points on ``base_dir`` and every component up to ``target``."""
-    if is_reparse_or_symlink(base_dir):
-        raise ReplayIsolationError(
-            f"SYMLINK_REJECTED: root directory '{base_dir}' cannot be a symlink or reparse point."
-        )
+    _check_not_symlink(base_dir, "root directory")
     try:
         rel = target.relative_to(base_dir)
     except ValueError as exc:
@@ -149,10 +159,7 @@ def _check_no_symlinks_to(base_dir: Path, target: Path) -> None:
     current = base_dir
     for part in rel.parts:
         current = current / part
-        if is_reparse_or_symlink(current):
-            raise ReplayIsolationError(
-                f"SYMLINK_REJECTED: path component '{current}' cannot be a symlink or reparse point."
-            )
+        _check_not_symlink(current, "path component")
 
 
 def _check_containment(base_dir: Path, candidate: Path) -> None:
@@ -167,10 +174,7 @@ def _check_containment(base_dir: Path, candidate: Path) -> None:
 
 
 def _check_file_safety(path: Path, protected_paths: Sequence[Path]) -> None:
-    if is_reparse_or_symlink(path):
-        raise ReplayIsolationError(
-            f"SYMLINK_REJECTED: target file '{path}' cannot be a symlink or reparse point."
-        )
+    _check_not_symlink(path, "target file")
     if not path.exists():
         resolved = path.resolve(strict=False)
         for protected in protected_paths:
@@ -269,10 +273,7 @@ def _write_manifest_exclusive(manifest_path: Path, manifest: RunManifest) -> Non
 
 
 def _read_manifest_nofollow(manifest_path: Path) -> RunManifest:
-    if is_reparse_or_symlink(manifest_path):
-        raise ReplayIsolationError(
-            f"SYMLINK_REJECTED: manifest '{manifest_path}' cannot be a symlink or reparse point."
-        )
+    _check_not_symlink(manifest_path, "manifest")
     if not manifest_path.exists():
         raise ReplayIsolationError(
             f"UNOWNED_WORKSPACE: missing required ownership manifest at '{manifest_path}'."
@@ -347,10 +348,7 @@ class ReplayWorkspace:
         clean_run_id = _check_identifier(run_id, "run_id")
 
         root = Path(replay_root)
-        if is_reparse_or_symlink(root):
-            raise ReplayIsolationError(
-                f"SYMLINK_REJECTED: replay_root '{root}' cannot be a symlink or reparse point."
-            )
+        _check_not_symlink(root, "replay_root")
 
         spec_dir = root / clean_spec_id
         run_dir = spec_dir / clean_run_id

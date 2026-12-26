@@ -76,19 +76,26 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _check_not_symlink(path: Path, label: str) -> None:
+    try:
+        flagged = is_reparse_or_symlink(path)
+    except OSError as exc:
+        raise DatasetIntegrityError(
+            f"PATH_STAT_FAILED: cannot safely stat {label} '{path}' ({exc})."
+        ) from exc
+    if flagged:
+        raise DatasetIntegrityError(
+            f"SYMLINK_REJECTED: {label} '{path}' cannot be a symlink or reparse point."
+        )
+
+
 def _reject_symlink_components(base_dir: Path, relative_parts: tuple[str, ...]) -> Path:
     """Walk ``relative_parts`` under ``base_dir``, rejecting any symlink or reparse point."""
-    if is_reparse_or_symlink(base_dir):
-        raise DatasetIntegrityError(
-            f"SYMLINK_REJECTED: directory '{base_dir}' cannot be a symlink or reparse point."
-        )
+    _check_not_symlink(base_dir, "directory")
     current = base_dir
     for part in relative_parts:
         current = current / part
-        if is_reparse_or_symlink(current):
-            raise DatasetIntegrityError(
-                f"SYMLINK_REJECTED: path component '{current}' cannot be a symlink or reparse point."
-            )
+        _check_not_symlink(current, "path component")
     resolved_base = base_dir.resolve()
     resolved_target = current.resolve()
     try:
@@ -231,15 +238,9 @@ class HistoricalDatasetStore:
             clean_id = validate_dataset_id(dataset_id)
         except ValueError as exc:
             raise DatasetIntegrityError(f"INVALID_DATASET_ID: {exc}") from exc
-        if is_reparse_or_symlink(self.root_dir):
-            raise DatasetIntegrityError(
-                f"SYMLINK_REJECTED: root directory '{self.root_dir}' cannot be a symlink or reparse point."
-            )
+        _check_not_symlink(self.root_dir, "root directory")
         candidate = self.root_dir / clean_id
-        if is_reparse_or_symlink(candidate):
-            raise DatasetIntegrityError(
-                f"SYMLINK_REJECTED: dataset directory '{candidate}' cannot be a symlink or reparse point."
-            )
+        _check_not_symlink(candidate, "dataset directory")
         resolved_root = self.root_dir.resolve(strict=False)
         resolved_candidate = candidate.resolve(strict=False)
         try:

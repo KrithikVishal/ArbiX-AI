@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import os
 import stat
+import tempfile
 from pathlib import Path
 
 IS_WINDOWS: bool = os.name == "nt"
@@ -49,6 +50,91 @@ _ADMINISTRATORS_SID = "S-1-5-32-544"
 
 # File attribute flag for symlinks, junctions, and mount points on Windows.
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+# Windows ACE type constants (winnt.h).
+ACCESS_ALLOWED_ACE_TYPE = 0x00
+ACCESS_DENIED_ACE_TYPE = 0x01
+ACCESS_ALLOWED_COMPOUND_ACE_TYPE = 0x04
+ACCESS_ALLOWED_OBJECT_ACE_TYPE = 0x05
+ACCESS_DENIED_OBJECT_ACE_TYPE = 0x06
+ACCESS_ALLOWED_CALLBACK_ACE_TYPE = 0x09
+ACCESS_DENIED_CALLBACK_ACE_TYPE = 0x0A
+ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE = 0x0B
+ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE = 0x0C
+
+_ACE_OBJECT_TYPE_PRESENT = 0x01
+_ACE_INHERITED_OBJECT_TYPE_PRESENT = 0x02
+_GUID_SIZE = 16
+_MIN_SID_SIZE = 8  # Revision(1) + SubAuthorityCount(1) + IdentifierAuthority(6)
+
+_DENY_ACE_TYPES = frozenset(
+    {
+        ACCESS_DENIED_ACE_TYPE,
+        ACCESS_DENIED_OBJECT_ACE_TYPE,
+        ACCESS_DENIED_CALLBACK_ACE_TYPE,
+        ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE,
+    }
+)
+
+
+def classify_windows_ace(
+    ace_type: int,
+    ace_size: int,
+    *,
+    object_flags: int = 0,
+) -> tuple[str, int | None]:
+    """Classify a Windows DACL ACE type and compute its SID offset for allow ACEs.
+
+    Returns:
+        ``("allow", sid_offset)`` for supported access-granting ACE types:
+        - ``ACCESS_ALLOWED_ACE_TYPE`` (0x00)
+        - ``ACCESS_ALLOWED_OBJECT_ACE_TYPE`` (0x05)
+        - ``ACCESS_ALLOWED_CALLBACK_ACE_TYPE`` (0x09)
+        - ``ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE`` (0x0B)
+        ``("deny", None)`` for known deny ACE types (0x01, 0x06, 0x0A, 0x0C).
+
+    Raises:
+        ValueError: For unsupported/compound/unknown ACE types or malformed/truncated
+            ACE sizes so inspection always fails closed.
+    """
+    if ace_size < 4:
+        raise ValueError(f"MALFORMED_ACE: ACE size {ace_size} is smaller than ACE_HEADER (4 bytes).")
+
+    if ace_type in _DENY_ACE_TYPES:
+        return "deny", None
+
+    if ace_type in (ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE):
+        sid_offset = 8  # ACE_HEADER(4) + Mask(4)
+        if ace_size < sid_offset + _MIN_SID_SIZE:
+            raise ValueError(
+                f"MALFORMED_ACE: allow ACE type 0x{ace_type:02x} has truncated size "
+                f"{ace_size} (need >= {sid_offset + _MIN_SID_SIZE})."
+            )
+        return "allow", sid_offset
+
+    if ace_type in (ACCESS_ALLOWED_OBJECT_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE):
+        # ACE_HEADER(4) + Mask(4) + Flags(4) + optional ObjectType GUID + optional InheritedObjectType GUID
+        if ace_size < 12:
+            raise ValueError(
+                f"MALFORMED_ACE: object allow ACE type 0x{ace_type:02x} has truncated size "
+                f"{ace_size} (need >= 12)."
+            )
+        sid_offset = 12
+        if object_flags & _ACE_OBJECT_TYPE_PRESENT:
+            sid_offset += _GUID_SIZE
+        if object_flags & _ACE_INHERITED_OBJECT_TYPE_PRESENT:
+            sid_offset += _GUID_SIZE
+        if ace_size < sid_offset + _MIN_SID_SIZE:
+            raise ValueError(
+                f"MALFORMED_ACE: object allow ACE type 0x{ace_type:02x} has truncated size "
+                f"{ace_size} (need >= {sid_offset + _MIN_SID_SIZE} for flags 0x{object_flags:x})."
+            )
+        return "allow", sid_offset
+
+    raise ValueError(
+        f"UNSUPPORTED_ACE_TYPE: Windows DACL contains unsupported ACE type 0x{ace_type:02x}; "
+        "failing closed."
+    )
 
 
 def is_stat_reparse_or_symlink(st: os.stat_result) -> bool:
@@ -63,35 +149,57 @@ def is_stat_reparse_or_symlink(st: os.stat_result) -> bool:
 
 
 def is_reparse_or_symlink(path: Path) -> bool:
-    """Return True if ``path`` exists as a symlink or (on Windows) any reparse point."""
+    """Return True if ``path`` exists as a symlink or (on Windows) any reparse point.
+
+    Returns ``False`` ONLY when ``path`` does not exist (``FileNotFoundError``).
+    Unexpected errors such as ``PermissionError``, access denied, or sharing
+    violations are propagated so callers never fail open.
+    """
     try:
         st = os.lstat(path)
-    except OSError:
+    except FileNotFoundError:
         return False
     return is_stat_reparse_or_symlink(st)
 
 
 def can_create_symlink(target_dir: Path) -> bool:
-    """Probe whether the current process can create a symlink in ``target_dir``."""
-    probe_target = target_dir / ".arbix_symlink_probe_target"
-    probe_link = target_dir / ".arbix_symlink_probe_link"
+    """Safely probe whether the current process can create a symlink in ``target_dir``.
+
+    Creates an isolated temporary directory via ``tempfile.mkdtemp`` so the probe
+    never collides with or deletes pre-existing files or directories.
+    """
+    probe_root: Path | None = None
+    probe_target: Path | None = None
+    probe_link: Path | None = None
+    target_created = False
+    link_created = False
     try:
-        probe_target.mkdir(exist_ok=True)
+        probe_root = Path(tempfile.mkdtemp(dir=str(target_dir), prefix=".arbix_symlink_probe_"))
+        probe_target = probe_root / "target"
+        probe_link = probe_root / "link"
+        probe_target.mkdir()
+        target_created = True
         os.symlink(probe_target, probe_link, target_is_directory=True)
+        link_created = True
         return True
     except OSError:
         return False
     finally:
-        try:
-            if probe_link.is_symlink() or probe_link.exists():
+        if link_created and probe_link is not None:
+            try:
                 probe_link.unlink()
-        except OSError:
-            pass
-        try:
-            if probe_target.exists():
+            except OSError:
+                pass
+        if target_created and probe_target is not None:
+            try:
                 probe_target.rmdir()
-        except OSError:
-            pass
+            except OSError:
+                pass
+        if probe_root is not None:
+            try:
+                probe_root.rmdir()
+            except OSError:
+                pass
 
 
 if IS_WINDOWS:
@@ -376,11 +484,31 @@ if IS_WINDOWS:
                     err = ctypes.get_last_error()
                     raise OSError(err, f"GetAce failed at index {idx}: {ctypes.FormatError(err)}")
                 header = ctypes.cast(ace_ptr, ctypes.POINTER(_ACE_HEADER)).contents
-                if header.AceType == _ACCESS_ALLOWED_ACE_TYPE:
-                    ace = ctypes.cast(ace_ptr, ctypes.POINTER(_ACCESS_ALLOWED_ACE)).contents
-                    sid_offset = _ACCESS_ALLOWED_ACE.SidStart.offset
-                    sid_ptr = ctypes.c_void_p(ace_ptr.value + sid_offset)  # type: ignore[operator]
-                    allowed_aces.append((_sid_to_string(sid_ptr), int(ace.Mask)))
+                ace_type = int(header.AceType)
+                ace_size = int(header.AceSize)
+                object_flags = 0
+                if ace_type in (
+                    ACCESS_ALLOWED_OBJECT_ACE_TYPE,
+                    ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE,
+                ):
+                    if ace_size < 12:
+                        raise ValueError(
+                            f"MALFORMED_ACE: object allow ACE type 0x{ace_type:02x} at index "
+                            f"{idx} has truncated size {ace_size} (need >= 12)."
+                        )
+                    object_flags = int(
+                        wintypes.DWORD.from_address(ace_ptr.value + 8).value  # type: ignore[operator]
+                    )
+
+                kind, sid_offset = classify_windows_ace(
+                    ace_type, ace_size, object_flags=object_flags
+                )
+                if kind == "deny":
+                    continue
+                assert sid_offset is not None
+                mask = int(wintypes.DWORD.from_address(ace_ptr.value + 4).value)  # type: ignore[operator]
+                sid_ptr = ctypes.c_void_p(ace_ptr.value + sid_offset)  # type: ignore[operator]
+                allowed_aces.append((_sid_to_string(sid_ptr), mask))
             return owner_sid, allowed_aces
         finally:
             _kernel32.LocalFree(sd_ptr)
@@ -395,6 +523,10 @@ if IS_WINDOWS:
         try:
             current_sid = windows_current_user_sid()
             owner_sid, allowed_aces = windows_inspect_path_security(path)
+        except ValueError as exc:
+            raise error_cls(
+                f"INSECURE_DIRECTORY_PERMISSIONS: {exc} (path='{path}')"
+            ) from exc
         except OSError as exc:
             raise error_cls(
                 f"WINDOWS_SECURITY_CHECK_FAILED: cannot inspect security descriptor for "
@@ -468,8 +600,18 @@ def create_private_dir(path: Path, *, parents: bool = False, exist_ok: bool = Fa
 
 
 __all__ = [
+    "ACCESS_ALLOWED_ACE_TYPE",
+    "ACCESS_ALLOWED_CALLBACK_ACE_TYPE",
+    "ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE",
+    "ACCESS_ALLOWED_COMPOUND_ACE_TYPE",
+    "ACCESS_ALLOWED_OBJECT_ACE_TYPE",
+    "ACCESS_DENIED_ACE_TYPE",
+    "ACCESS_DENIED_CALLBACK_ACE_TYPE",
+    "ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE",
+    "ACCESS_DENIED_OBJECT_ACE_TYPE",
     "IS_WINDOWS",
     "can_create_symlink",
+    "classify_windows_ace",
     "create_private_dir",
     "harden_private_dir",
     "is_reparse_or_symlink",

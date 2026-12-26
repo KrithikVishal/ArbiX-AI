@@ -155,7 +155,13 @@ class CheckpointManager:
         ckpt_path = Path(path)
         if not ckpt_path.exists() or not ckpt_path.is_file():
             raise CheckpointIntegrityError(f"CHECKPOINT_MISSING: '{ckpt_path}' not found.")
-        if is_reparse_or_symlink(ckpt_path):
+        try:
+            flagged = is_reparse_or_symlink(ckpt_path)
+        except OSError as exc:
+            raise CheckpointIntegrityError(
+                f"CHECKPOINT_STAT_FAILED: cannot safely stat checkpoint '{ckpt_path}' ({exc})."
+            ) from exc
+        if flagged:
             raise CheckpointIntegrityError(
                 f"SYMLINK_REJECTED: checkpoint '{ckpt_path}' is a symlink or reparse point."
             )
