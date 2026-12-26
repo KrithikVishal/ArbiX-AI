@@ -1,4 +1,4 @@
-"""Deterministic multi-session event scheduler and tie-breaker (Milestone 10.2a.1).
+"""Deterministic multi-session event scheduler and tie-breaker (Milestone 10.2a.2).
 
 Ordering contract (architecture §5):
 - ``arrival_time`` mode:
@@ -17,21 +17,47 @@ Ordering contract (architecture §5):
   - Ties across different venues or missing ``sequence_id`` emit an ``AmbiguityRecord``.
 - Never uses UUIDs, random identifiers, or wall-clock APIs as chronological evidence.
 
-Ambiguity aggregation and bounded diagnostic retention:
-- Tie groups are accumulated per active ``effective_ts`` while events for that timestamp
-  may still arrive. A complete, immutable ``AmbiguityRecord`` (with deterministically
-  sorted participating ``sessions`` and distinct ``payload_hashes``) is finalized only
-  when the timestamp is closed (via ``pop_ready()`` watermark cutoff, ``drain()``, or
-  bounded eviction of closed ``buffered_count == 0`` groups during ``pop_next()``).
-- Aggregate counts vs. retained samples:
-  - ``total_ambiguity_events`` and ``late_dropped_events`` are exact O(1) counters
-    across the full replay stream.
-  - ``ambiguous_ordering_events()`` and ``late_event_records`` return bounded retained
-    detailed samples capped at ``max_retained_ambiguity_records`` and
-    ``max_retained_late_records``.
-  - When any cap is reached, ``ambiguity_records_truncated`` /
-    ``late_records_truncated`` (or ``AmbiguityRecord.payload_hashes_truncated``) is
-    explicitly set to ``True``. Diagnostics are never silently discarded.
+Tie-group closure semantics:
+- A timestamp tie group is NEVER finalized merely because its currently buffered event
+  count reaches zero. A later ``push()`` may still introduce another event at that same
+  timestamp.
+- Tie groups are finalized ONLY when a valid closure guarantee exists:
+  1. ``pop_ready(watermark_ts)``: ``ts <= cutoff`` AND ``ts < _last_watermark_ts``
+     (because ``push()`` rejects every event with ``effective_ts < _last_watermark_ts``
+     as late, no future accepted event can arrive for ``ts``).
+  2. ``pop_next()``: only if ``_last_watermark_ts`` is set and
+     ``ts < _last_watermark_ts`` (strictly behind watermark) with zero buffered events.
+  3. ``drain()``: explicit end-of-stream closure for all remaining timestamps.
+- If ``push()`` would exceed ``max_active_tie_groups`` without a closure guarantee, it
+  fails closed with ``ReplayLimitExceededError`` instead of finalizing prematurely or
+  silently discarding state.
+
+Memory accounting (bounded by configured limits, NOT constant independent of limits):
+- Event heap: at most ``max_reorder_buffer_events`` ``ScheduledEnvelope`` entries.
+- Active tie groups (``_active_ties``): at most ``max_active_tie_groups`` entries
+  (defaults to ``max_reorder_buffer_events``). Non-ambiguous groups are deleted on
+  closure.
+- Participants per tie group (``AmbiguityRecord.sessions``): at most
+  ``max_participants_per_tie`` (``>= 2``) lexicographically smallest distinct IDs,
+  order-independent under input shuffling; sets ``sessions_truncated=True`` if capped.
+- Payload hashes per tie group (``AmbiguityRecord.payload_hashes``): at most
+  ``max_payload_hashes_per_tie`` (``>= 1``) lexicographically smallest distinct hashes,
+  independent of the participant cap; sets ``payload_hashes_truncated=True`` if capped.
+- Retained ambiguity records: at most ``max_retained_ambiguity_records`` finalized
+  ``AmbiguityRecord`` samples; sets ``ambiguity_records_truncated=True`` if capped.
+- Retained late-event records: at most ``max_retained_late_records``
+  ``LateEventRecord`` samples; sets ``late_records_truncated=True`` if capped.
+- Tracked collector sessions (``_session_emitted`` / ``_session_buffered``): at most
+  ``max_tracked_sessions`` distinct ``collector_session_id``s with ``capture_sequence``
+  in ``arrival_time`` mode; never silently evicted. Exceeding the limit raises
+  ``ReplayLimitExceededError``. Active buffered sequence points are strictly bounded
+  by ``max_reorder_buffer_events``.
+
+Aggregate counters vs. retained diagnostic samples:
+- ``total_ambiguity_events`` and ``late_dropped_events`` are exact integer counters
+  across the entire replay stream.
+- ``ambiguous_ordering_events()`` and ``late_event_records`` return bounded retained
+  diagnostic samples. Always inspect truncation flags alongside retained samples.
 """
 
 from __future__ import annotations
@@ -58,6 +84,8 @@ from app.replay.source import ScheduledEnvelope, resolve_effective_timestamp
 DEFAULT_MAX_RETAINED_AMBIGUITY_RECORDS = 1_000
 DEFAULT_MAX_RETAINED_LATE_RECORDS = 1_000
 DEFAULT_MAX_PAYLOAD_HASHES_PER_TIE = 1_000
+DEFAULT_MAX_PARTICIPANTS_PER_TIE = 256
+DEFAULT_MAX_TRACKED_SESSIONS = 1_000
 
 AmbiguityReason = Literal["CROSS_SESSION_TIMESTAMP_TIE", "EXCHANGE_TIME_TIE"]
 
@@ -70,6 +98,7 @@ class AmbiguityRecord(BaseModel):
     reason: AmbiguityReason
     effective_ts: datetime
     sessions: tuple[str, ...] = ()
+    sessions_truncated: bool = False
     tie_break_key: str
     payload_hashes: tuple[str, ...] = ()
     payload_hashes_truncated: bool = False
@@ -88,11 +117,34 @@ class LateEventRecord(BaseModel):
     payload_sha256: str = Field(..., min_length=64, max_length=64)
 
 
+def _add_bounded_lex_smallest(
+    bucket: set[str],
+    value: str,
+    limit: int,
+) -> bool:
+    """Insert ``value`` retaining at most the ``limit`` lexicographically smallest entries.
+
+    Guarantees an identical retained sample regardless of input arrival order.
+    Returns ``True`` if truncation occurred (i.e. at least one distinct value was omitted).
+    """
+    if value in bucket:
+        return False
+    if len(bucket) < limit:
+        bucket.add(value)
+        return False
+    largest = max(bucket)
+    if value < largest:
+        bucket.remove(largest)
+        bucket.add(value)
+    return True
+
+
 class _TieGroupAccumulator:
     """Mutable internal accumulator for one unfinalized ``effective_ts`` tie group."""
 
     __slots__ = (
         "groups",
+        "groups_truncated",
         "payload_hashes",
         "payload_hashes_truncated",
         "has_missing_seq",
@@ -102,6 +154,7 @@ class _TieGroupAccumulator:
 
     def __init__(self) -> None:
         self.groups: set[str] = set()
+        self.groups_truncated: bool = False
         self.payload_hashes: set[str] = set()
         self.payload_hashes_truncated: bool = False
         self.has_missing_seq: bool = False
@@ -157,7 +210,7 @@ class _HeapEntry:
 
 
 class EventScheduler:
-    """Bounded deterministic min-heap event scheduler with contradiction & tie tracking."""
+    """Bounded deterministic min-heap event scheduler with safe closure & tie tracking."""
 
     def __init__(
         self,
@@ -168,6 +221,9 @@ class EventScheduler:
         max_retained_ambiguity_records: int = DEFAULT_MAX_RETAINED_AMBIGUITY_RECORDS,
         max_retained_late_records: int = DEFAULT_MAX_RETAINED_LATE_RECORDS,
         max_payload_hashes_per_tie: int = DEFAULT_MAX_PAYLOAD_HASHES_PER_TIE,
+        max_participants_per_tie: int = DEFAULT_MAX_PARTICIPANTS_PER_TIE,
+        max_active_tie_groups: int | None = None,
+        max_tracked_sessions: int = DEFAULT_MAX_TRACKED_SESSIONS,
     ) -> None:
         if max_reorder_buffer_events < 1:
             raise ValueError("max_reorder_buffer_events must be >= 1.")
@@ -179,6 +235,15 @@ class EventScheduler:
             raise ValueError("max_retained_late_records must be >= 0.")
         if max_payload_hashes_per_tie < 1:
             raise ValueError("max_payload_hashes_per_tie must be >= 1.")
+        if max_participants_per_tie < 2:
+            raise ValueError("max_participants_per_tie must be >= 2.")
+        resolved_max_tie_groups = (
+            max_reorder_buffer_events if max_active_tie_groups is None else max_active_tie_groups
+        )
+        if resolved_max_tie_groups < 1:
+            raise ValueError("max_active_tie_groups must be >= 1.")
+        if max_tracked_sessions < 1:
+            raise ValueError("max_tracked_sessions must be >= 1.")
 
         self._availability_mode = availability_mode
         self._max_reorder_buffer_events = max_reorder_buffer_events
@@ -186,13 +251,14 @@ class EventScheduler:
         self._max_retained_ambiguity_records = max_retained_ambiguity_records
         self._max_retained_late_records = max_retained_late_records
         self._max_payload_hashes_per_tie = max_payload_hashes_per_tie
-        # Cap unfinalized timestamp accumulators so pop_next()-only loops stay bounded.
-        self._max_active_tie_groups = max_reorder_buffer_events
+        self._max_participants_per_tie = max_participants_per_tie
+        self._max_active_tie_groups = resolved_max_tie_groups
+        self._max_tracked_sessions = max_tracked_sessions
 
         self._heap: list[_HeapEntry] = []
         self._last_watermark_ts: datetime | None = None
 
-        # Exact aggregate counters (O(1) memory).
+        # Exact aggregate counters (never truncated).
         self._total_late_events: int = 0
         self._total_ambiguity_events: int = 0
 
@@ -213,6 +279,8 @@ class EventScheduler:
         self._session_buffered: dict[str, list[tuple[int, datetime, int | None]]] = defaultdict(
             list
         )
+        # Explicit set of tracked session IDs (bounded by max_tracked_sessions).
+        self._tracked_sessions: set[str] = set()
 
     @property
     def availability_mode(self) -> AvailabilityMode:
@@ -226,6 +294,11 @@ class EventScheduler:
     def active_tie_group_count(self) -> int:
         """Number of unfinalized timestamp tie-group accumulators currently held in memory."""
         return len(self._active_ties)
+
+    @property
+    def tracked_session_count(self) -> int:
+        """Number of collector sessions with retained sequence-contradiction state."""
+        return len(self._tracked_sessions)
 
     @property
     def total_ambiguity_events(self) -> int:
@@ -260,8 +333,7 @@ class EventScheduler:
         """Return bounded retained finalized ambiguous timestamp tie records.
 
         Records are emitted in deterministic ascending ``effective_ts`` order only
-        after their tie group is closed. Check ``total_ambiguity_events`` and
-        ``ambiguity_records_truncated`` to distinguish exact counts from retained samples.
+        after their tie group is safely closed by watermark advancement or ``drain()``.
         """
         return tuple(self._ambiguity_records)
 
@@ -333,20 +405,24 @@ class EventScheduler:
             self._active_ties[ts] = acc
 
         if self._availability_mode == "arrival_time":
-            acc.groups.add(ev.collector_session_id or "")
+            participant = ev.collector_session_id or ""
         else:
-            acc.groups.add(f"{ev.exchange}:{ev.symbol}")
+            participant = f"{ev.exchange}:{ev.symbol}"
             if ev.sequence_id is None:
                 acc.has_missing_seq = True
 
+        if _add_bounded_lex_smallest(acc.groups, participant, self._max_participants_per_tie):
+            acc.groups_truncated = True
+
+        if _add_bounded_lex_smallest(
+            acc.payload_hashes,
+            envelope.payload_sha256,
+            self._max_payload_hashes_per_tie,
+        ):
+            acc.payload_hashes_truncated = True
+
         acc.event_count += 1
         acc.buffered_count += 1
-
-        if envelope.payload_sha256 not in acc.payload_hashes:
-            if len(acc.payload_hashes) < self._max_payload_hashes_per_tie:
-                acc.payload_hashes.add(envelope.payload_sha256)
-            else:
-                acc.payload_hashes_truncated = True
 
     def _finalize_timestamp(self, ts: datetime) -> None:
         acc = self._active_ties.pop(ts, None)
@@ -372,6 +448,7 @@ class EventScheduler:
                     reason=reason,
                     effective_ts=ts,
                     sessions=tuple(sorted(acc.groups)),
+                    sessions_truncated=acc.groups_truncated,
                     tie_break_key=tie_break_key,
                     payload_hashes=tuple(sorted(acc.payload_hashes)),
                     payload_hashes_truncated=acc.payload_hashes_truncated,
@@ -380,23 +457,29 @@ class EventScheduler:
         else:
             self._ambiguity_records_truncated = True
 
-    def _finalize_closed_ties(self, *, cutoff: datetime | None = None, finalize_all: bool = False) -> None:
+    def _finalize_closed_ties(
+        self,
+        *,
+        cutoff: datetime | None = None,
+        finalize_all: bool = False,
+    ) -> None:
+        """Finalize only timestamps guaranteed permanently closed (never on buffer==0 alone)."""
         to_finalize: list[datetime] = []
         for ts, acc in self._active_ties.items():
             if acc.buffered_count > 0:
                 continue
-            if finalize_all or (cutoff is not None and ts <= cutoff):
+            if finalize_all:
+                to_finalize.append(ts)
+            elif (
+                cutoff is not None
+                and self._last_watermark_ts is not None
+                and ts <= cutoff
+                and ts < self._last_watermark_ts
+            ):
+                # push() rejects all events with effective_ts < _last_watermark_ts as late,
+                # so no future accepted event can enter this tie group.
                 to_finalize.append(ts)
         for ts in sorted(to_finalize):
-            self._finalize_timestamp(ts)
-
-    def _evict_excess_closed_ties(self) -> None:
-        """Bound unfinalized tie-group memory when callers pop via ``pop_next()`` only."""
-        if len(self._active_ties) <= self._max_active_tie_groups:
-            return
-        closed = sorted(ts for ts, acc in self._active_ties.items() if acc.buffered_count == 0)
-        excess = len(self._active_ties) - self._max_active_tie_groups
-        for ts in closed[:excess]:
             self._finalize_timestamp(ts)
 
     def _on_emit(self, envelope: ScheduledEnvelope) -> None:
@@ -434,6 +517,9 @@ class EventScheduler:
         Returns ``False`` if the event is late (behind the committed watermark). Late
         events always increment ``late_dropped_events``; detailed records are retained
         up to ``max_retained_late_records``. Returns ``True`` if queued.
+
+        Raises ``ReplayLimitExceededError`` (without mutating state) when the reorder
+        buffer, active tie-group capacity, or tracked collector session cap is exceeded.
         """
         effective_ts = resolve_effective_timestamp(envelope.event, self._availability_mode)
         if envelope.effective_ts != effective_ts:
@@ -462,19 +548,43 @@ class EventScheduler:
                 f"{self._max_reorder_buffer_events} exceeded."
             )
 
-        self._validate_session_order(envelope)
-        self._accumulate_tie_event(envelope)
-
         if (
-            self._availability_mode == "arrival_time"
-            and envelope.event.collector_session_id is not None
-            and envelope.event.capture_sequence is not None
+            envelope.effective_ts not in self._active_ties
+            and len(self._active_ties) >= self._max_active_tie_groups
         ):
-            self._session_buffered[envelope.event.collector_session_id].append(
+            raise ReplayLimitExceededError(
+                f"ACTIVE_TIE_GROUPS_LIMIT_EXCEEDED: active tie-group capacity "
+                f"{self._max_active_tie_groups} exceeded without a valid closure guarantee; "
+                "advance watermark via pop_ready() or call drain()."
+            )
+
+        ev = envelope.event
+        tracks_session = (
+            self._availability_mode == "arrival_time"
+            and ev.collector_session_id is not None
+            and ev.capture_sequence is not None
+        )
+        if (
+            tracks_session
+            and ev.collector_session_id not in self._tracked_sessions
+            and len(self._tracked_sessions) >= self._max_tracked_sessions
+        ):
+            raise ReplayLimitExceededError(
+                f"TRACKED_SESSIONS_LIMIT_EXCEEDED: tracked collector session capacity "
+                f"{self._max_tracked_sessions} exceeded."
+            )
+
+        self._validate_session_order(envelope)
+
+        # Commit mutations only after all validation and limit checks pass.
+        self._accumulate_tie_event(envelope)
+        if tracks_session and ev.collector_session_id is not None and ev.capture_sequence is not None:
+            self._tracked_sessions.add(ev.collector_session_id)
+            self._session_buffered[ev.collector_session_id].append(
                 (
-                    envelope.event.capture_sequence,
+                    ev.capture_sequence,
                     envelope.effective_ts,
-                    envelope.event.capture_monotonic_ns,
+                    ev.capture_monotonic_ns,
                 )
             )
 
@@ -487,7 +597,7 @@ class EventScheduler:
         return True
 
     def pop_ready(self, watermark_ts: datetime | str) -> list[ScheduledEnvelope]:
-        """Advance watermark, pop ready events, and finalize closed tie groups."""
+        """Advance watermark, pop ready events, and finalize strictly closed tie groups."""
         if isinstance(watermark_ts, (bool, int, float)):
             raise OrderingContradictionError(
                 "NON_MONOTONIC_WATERMARK: watermark must be a timezone-aware UTC datetime."
@@ -509,14 +619,17 @@ class EventScheduler:
         return ready
 
     def pop_next(self) -> ScheduledEnvelope | None:
-        """Pop and return the single earliest buffered envelope, or ``None`` if empty."""
+        """Pop and return the single earliest buffered envelope, or ``None`` if empty.
+
+        Only finalizes a tie group when it is strictly behind ``_last_watermark_ts``.
+        Never finalizes merely because ``buffered_count`` reaches zero.
+        """
         if not self._heap:
             return None
         entry = heapq.heappop(self._heap)
         self._on_emit(entry.envelope)
         if self._last_watermark_ts is not None and entry.envelope.effective_ts < self._last_watermark_ts:
             self._finalize_closed_ties(cutoff=entry.envelope.effective_ts)
-        self._evict_excess_closed_ties()
         return entry.envelope
 
     def drain(self) -> list[ScheduledEnvelope]:
@@ -531,9 +644,11 @@ class EventScheduler:
 
 
 __all__ = [
+    "DEFAULT_MAX_PARTICIPANTS_PER_TIE",
     "DEFAULT_MAX_PAYLOAD_HASHES_PER_TIE",
     "DEFAULT_MAX_RETAINED_AMBIGUITY_RECORDS",
     "DEFAULT_MAX_RETAINED_LATE_RECORDS",
+    "DEFAULT_MAX_TRACKED_SESSIONS",
     "AmbiguityReason",
     "AmbiguityRecord",
     "EventScheduler",

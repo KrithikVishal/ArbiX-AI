@@ -379,7 +379,135 @@ def test_long_stream_keeps_diagnostic_storage_bounded() -> None:
         ready = sched.pop_ready(ts)
         assert len(ready) == 2
 
+    # End-of-stream drain closes the final timestamp (base + 499s == watermark).
+    assert sched.drain() == []
     assert sched.active_tie_group_count == 0
     assert sched.total_ambiguity_events == 500
     assert sched.ambiguity_records_truncated is True
     assert len(sched.ambiguous_ordering_events()) == 10
+
+
+def test_pop_next_never_finalizes_prematurely_and_fails_closed_at_tie_limit() -> None:
+    t1 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    t2 = t1 + timedelta(seconds=1)
+    t3 = t1 + timedelta(seconds=2)
+    t4 = t1 + timedelta(seconds=3)
+
+    sched = EventScheduler(
+        availability_mode="arrival_time",
+        max_reorder_buffer_events=10,
+        max_reorder_window_ms=0,
+        max_active_tie_groups=3,
+    )
+
+    # 1. Push and pop all events at T1 via pop_next().
+    sched.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=t1, session_id="s1", capture_seq=1, bid="60000", ask="60001"))
+    sched.push(_env(exchange="kraken", symbol="BTC/USDT", ing_ts=t1, session_id="s2", capture_seq=1, bid="60002", ask="60003"))
+    assert sched.pop_next() is not None
+    assert sched.pop_next() is not None
+    assert sched.pending_count == 0
+    assert sched.active_tie_group_count == 1
+    assert sched.ambiguous_ordering_events() == ()
+
+    # 2. Push and pop distinct later timestamps to reach active tie-group limit (3).
+    sched.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=t2, session_id="s1", capture_seq=2, bid="60010", ask="60011"))
+    assert sched.pop_next() is not None
+    sched.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=t3, session_id="s1", capture_seq=3, bid="60020", ask="60021"))
+    assert sched.pop_next() is not None
+    assert sched.active_tie_group_count == 3
+
+    # 3. Attempt another distinct timestamp -> must fail closed instead of finalizing T1.
+    with pytest.raises(ReplayLimitExceededError, match="ACTIVE_TIE_GROUPS_LIMIT_EXCEEDED"):
+        sched.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=t4, session_id="s1", capture_seq=4))
+
+    # 4. T1 was NOT finalized prematurely and remains open for a third session.
+    assert sched.ambiguous_ordering_events() == ()
+    assert sched.total_ambiguity_events == 0
+    sched.push(_env(exchange="coinbase", symbol="BTC/USDT", ing_ts=t1, session_id="s3", capture_seq=1, bid="60004", ask="60005"))
+
+    # 5. Valid watermark strictly past T1 closes T1 and emits complete record once.
+    ready = sched.pop_ready(t2)
+    assert len(ready) == 1
+    ambig = sched.ambiguous_ordering_events()
+    assert len(ambig) == 1
+    assert sched.total_ambiguity_events == 1
+    assert ambig[0].effective_ts == t1
+    assert ambig[0].sessions == ("s1", "s2", "s3")
+
+    # 6. Late event for T1 after watermark is rejected as late; no second ambiguity record.
+    late = _env(exchange="okx", symbol="BTC/USDT", ing_ts=t1, session_id="s4", capture_seq=1, bid="60006", ask="60007")
+    assert sched.push(late) is False
+    assert sched.late_dropped_events == 1
+    assert sched.total_ambiguity_events == 1
+    assert len(sched.ambiguous_ordering_events()) == 1
+
+
+def test_participant_cap_below_at_above_and_shuffled_determinism() -> None:
+    import random
+
+    ts = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Below cap (2 < 3)
+    s_below = EventScheduler(max_participants_per_tie=3, max_payload_hashes_per_tie=10)
+    for sid in ("sess-b", "sess-a"):
+        s_below.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=ts, session_id=sid, capture_seq=1))
+    s_below.drain()
+    r_below = s_below.ambiguous_ordering_events()[0]
+    assert r_below.sessions == ("sess-a", "sess-b")
+    assert r_below.sessions_truncated is False
+
+    # Exactly at cap (3 == 3)
+    s_at = EventScheduler(max_participants_per_tie=3, max_payload_hashes_per_tie=10)
+    for sid in ("sess-c", "sess-a", "sess-b"):
+        s_at.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=ts, session_id=sid, capture_seq=1))
+    s_at.drain()
+    r_at = s_at.ambiguous_ordering_events()[0]
+    assert r_at.sessions == ("sess-a", "sess-b", "sess-c")
+    assert r_at.sessions_truncated is False
+
+    # Above cap (5 > 3), independent of payload-hash cap (10). Shuffles yield identical sample.
+    events = [
+        _env(exchange="binance", symbol="BTC/USDT", ing_ts=ts, session_id=sid, capture_seq=1, bid=str(60000 + i), ask=str(60001 + i))
+        for i, sid in enumerate(("sess-e", "sess-c", "sess-a", "sess-d", "sess-b"))
+    ]
+    rng = random.Random(123)
+    for _ in range(8):
+        shuffled = list(events)
+        rng.shuffle(shuffled)
+        s_above = EventScheduler(max_participants_per_tie=3, max_payload_hashes_per_tie=10)
+        for ev in shuffled:
+            s_above.push(ev)
+        s_above.drain()
+        rec = s_above.ambiguous_ordering_events()[0]
+        assert s_above.total_ambiguity_events == 1
+        assert rec.sessions == ("sess-a", "sess-b", "sess-c")
+        assert rec.sessions_truncated is True
+        assert len(rec.payload_hashes) == 5
+        assert rec.payload_hashes_truncated is False
+
+
+def test_tracked_session_cap_and_constructor_validation() -> None:
+    t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=1)
+    sched = EventScheduler(max_tracked_sessions=2)
+    sched.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=t0, session_id="s1", capture_seq=1))
+    sched.pop_next()
+    sched.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=t0, session_id="s2", capture_seq=1))
+    assert sched.tracked_session_count == 2
+
+    # Third distinct session fails closed without mutating state.
+    with pytest.raises(ReplayLimitExceededError, match="TRACKED_SESSIONS_LIMIT_EXCEEDED"):
+        sched.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=t1, session_id="s3", capture_seq=1))
+    assert sched.tracked_session_count == 2
+
+    # Contradiction detection for already-emitted session s1 remains active.
+    t_earlier = t0 - timedelta(seconds=1)
+    with pytest.raises(OrderingContradictionError, match="TIMESTAMP_SEQUENCE_CONTRADICTION"):
+        sched.push(_env(exchange="binance", symbol="BTC/USDT", ing_ts=t_earlier, session_id="s1", capture_seq=2))
+
+    with pytest.raises(ValueError, match="max_participants_per_tie"):
+        EventScheduler(max_participants_per_tie=1)
+    with pytest.raises(ValueError, match="max_active_tie_groups"):
+        EventScheduler(max_active_tie_groups=0)
+    with pytest.raises(ValueError, match="max_tracked_sessions"):
+        EventScheduler(max_tracked_sessions=0)
