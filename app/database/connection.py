@@ -25,6 +25,10 @@ class RecoveryError(PersistenceError):
     """Raised when restoring or reconciling a persisted portfolio fails."""
 
 
+class ConcurrencyConflictError(PersistenceError):
+    """Raised when persisting a candidate built from a stale portfolio state."""
+
+
 def decimal_to_text(value: Decimal) -> str:
     """Serialize a finite Decimal losslessly as exact TEXT."""
     if not isinstance(value, Decimal) or not value.is_finite():
@@ -130,15 +134,23 @@ class DatabaseConnection:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Execute a block inside an explicit SQLite IMMEDIATE transaction."""
+        """Execute a block inside an explicit SQLite IMMEDIATE transaction.
+
+        Guarantees a safe ROLLBACK attempt if an exception occurs either
+        inside the transaction body or during ``COMMIT`` itself.
+        """
         conn = self.connect()
         conn.execute("BEGIN IMMEDIATE;")
         try:
             yield conn
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK;")
-            raise
-        else:
             if conn.in_transaction:
                 conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    # Preserve the original exception if SQLite already aborted
+                    # or cannot execute ROLLBACK cleanly.
+                    pass
+            raise

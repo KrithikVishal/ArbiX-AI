@@ -1160,7 +1160,7 @@ class PortfolioLedger:
         )
 
     def reconcile(self, *, checked_at: datetime | None = None) -> PortfolioReconciliationReport:
-        """Replay ledger entries from zero and verify every balance invariant."""
+        """Replay ledger entries from zero and verify balances, reservations, fills, sequence, and positions."""
         ts = (
             _normalize_utc_timestamp(checked_at)
             if checked_at is not None
@@ -1168,16 +1168,41 @@ class PortfolioLedger:
         )
         issues: list[str] = []
 
+        if self._entry_seq < 0:
+            issues.append(f"INVALID_ENTRY_SEQUENCE: entry_seq ({self._entry_seq}) cannot be negative.")
+        if self._entry_seq < len(self._entries):
+            issues.append(
+                f"INVALID_ENTRY_SEQUENCE: entry_seq ({self._entry_seq}) is less than "
+                f"ledger entry count ({len(self._entries)})."
+            )
+
+        entry_prefix = f"{self._portfolio_id}-entry-"
         seen_entry_ids: set[str] = set()
         seen_fill_debits: set[str] = set()
+        ledger_fill_ids: set[str] = set()
         replayed_total: dict[tuple[str, str], Decimal] = {}
         replayed_available: dict[tuple[str, str], Decimal] = {}
         replayed_reserved: dict[tuple[str, str], Decimal] = {}
+        replayed_realized: dict[tuple[str, str], Decimal] = {}
 
         for entry in self._entries:
             if entry.entry_id in seen_entry_ids:
                 issues.append(f"DUPLICATE_LEDGER_ENTRY: '{entry.entry_id}'.")
             seen_entry_ids.add(entry.entry_id)
+
+            if entry.entry_id.startswith(entry_prefix):
+                suffix = entry.entry_id[len(entry_prefix) :]
+                if suffix.isdigit():
+                    seq_num = int(suffix)
+                    if seq_num > self._entry_seq:
+                        issues.append(
+                            f"INVALID_ENTRY_SEQUENCE: entry '{entry.entry_id}' exceeds "
+                            f"entry_seq ({self._entry_seq})."
+                        )
+
+            if entry.entry_type in ("trade_debit", "trade_credit", "fee", "realized_pnl_adjustment"):
+                if entry.fill_id is not None:
+                    ledger_fill_ids.add(entry.fill_id)
 
             if entry.entry_type == "trade_debit" and entry.fill_id is not None:
                 if entry.fill_id in seen_fill_debits:
@@ -1198,9 +1223,32 @@ class PortfolioLedger:
             elif entry.entry_type == "release_reservation":
                 replayed_available[key] += entry.amount
                 replayed_reserved[key] -= entry.amount
-            # realized_pnl_adjustment is informational and excluded from cash balance replay
+            elif entry.entry_type == "realized_pnl_adjustment":
+                replayed_realized[key] = replayed_realized.get(key, Decimal("0")) + entry.amount
 
-        all_keys = set(self._balances.keys()) | set(replayed_total.keys())
+        # Validate settled_fill_ids covers every fill referenced in ledger entries
+        missing_settled = ledger_fill_ids - self._settled_fill_ids
+        if missing_settled:
+            issues.append(
+                f"SETTLED_FILL_MISMATCH: ledger references unsettled fill_ids {sorted(missing_settled)}."
+            )
+
+        # Validate active reservations aggregate to exact balance.reserved amounts
+        active_reserved_by_key: dict[tuple[str, str], Decimal] = {}
+        for order_id, (r_ex, r_ccy, r_amt) in self._reservations.items():
+            if not isinstance(r_amt, Decimal) or not r_amt.is_finite() or r_amt <= Decimal("0"):
+                issues.append(
+                    f"INVALID_RESERVATION: order '{order_id}' has invalid reservation amount {r_amt!r}."
+                )
+                continue
+            r_key = (r_ex.strip().lower(), r_ccy.strip().upper())
+            active_reserved_by_key[r_key] = active_reserved_by_key.get(r_key, Decimal("0")) + r_amt
+
+        all_keys = (
+            set(self._balances.keys())
+            | set(replayed_total.keys())
+            | set(active_reserved_by_key.keys())
+        )
         for key in sorted(all_keys):
             ex, ccy = key
             bal = self._balances.get(key)
@@ -1217,6 +1265,13 @@ class PortfolioLedger:
                     f"available ({bal.available}) + reserved ({bal.reserved})."
                 )
 
+            expected_active_res = active_reserved_by_key.get(key, Decimal("0"))
+            if bal.reserved != expected_active_res:
+                issues.append(
+                    f"RESERVATION_MISMATCH: {ex}:{ccy} balance.reserved ({bal.reserved}) != "
+                    f"active reservations sum ({expected_active_res})."
+                )
+
             rt = replayed_total.get(key, Decimal("0"))
             ra = replayed_available.get(key, Decimal("0"))
             rr = replayed_reserved.get(key, Decimal("0"))
@@ -1224,6 +1279,44 @@ class PortfolioLedger:
                 issues.append(
                     f"LEDGER_BALANCE_MISMATCH: {ex}:{ccy} current=({bal.total}, {bal.available}, {bal.reserved}) "
                     f"!= replayed=({rt}, {ra}, {rr})."
+                )
+
+        # Validate positions, cost basis, average entry price, and realized P&L
+        pos_realized_by_key: dict[tuple[str, str], Decimal] = {}
+        for (ex, sym), pos in sorted(self._positions.items()):
+            if pos.quantity < Decimal("0") or pos.cost_basis < Decimal("0") or pos.average_entry_price < Decimal("0"):
+                issues.append(f"INVALID_POSITION: {ex}:{sym} has negative quantity, cost_basis, or average_entry_price.")
+                continue
+            if pos.quantity == Decimal("0"):
+                if pos.cost_basis != Decimal("0") or pos.average_entry_price != Decimal("0"):
+                    issues.append(
+                        f"POSITION_COST_BASIS_MISMATCH: closed position {ex}:{sym} has non-zero "
+                        f"cost_basis ({pos.cost_basis}) or average_entry_price ({pos.average_entry_price})."
+                    )
+            else:
+                if pos.cost_basis <= Decimal("0"):
+                    issues.append(
+                        f"POSITION_COST_BASIS_MISMATCH: open position {ex}:{sym} has non-positive "
+                        f"cost_basis ({pos.cost_basis}) for quantity ({pos.quantity})."
+                    )
+                else:
+                    expected_avg = pos.cost_basis / pos.quantity
+                    if pos.average_entry_price != expected_avg:
+                        issues.append(
+                            f"POSITION_AVG_PRICE_MISMATCH: {ex}:{sym} average_entry_price "
+                            f"({pos.average_entry_price}) != cost_basis / quantity ({expected_avg})."
+                        )
+            rkey = (pos.exchange_id, pos.quote_currency)
+            pos_realized_by_key[rkey] = pos_realized_by_key.get(rkey, Decimal("0")) + pos.realized_pnl
+
+        all_realized_keys = set(pos_realized_by_key.keys()) | set(replayed_realized.keys())
+        for rkey in sorted(all_realized_keys):
+            p_pnl = pos_realized_by_key.get(rkey, Decimal("0"))
+            l_pnl = replayed_realized.get(rkey, Decimal("0"))
+            if p_pnl != l_pnl:
+                issues.append(
+                    f"REALIZED_PNL_MISMATCH: {rkey[0]}:{rkey[1]} position realized_pnl ({p_pnl}) "
+                    f"!= ledger realized_pnl_adjustment sum ({l_pnl})."
                 )
 
         return PortfolioReconciliationReport(

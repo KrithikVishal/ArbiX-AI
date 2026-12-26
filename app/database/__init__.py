@@ -4,6 +4,7 @@ Importing this package never creates or opens a database connection.
 """
 
 from app.database.connection import (
+    ConcurrencyConflictError,
     DatabaseConnection,
     IdempotencyConflictError,
     PersistenceError,
@@ -30,6 +31,7 @@ from app.database.repositories import (
 from app.database.schema import SCHEMA_V1_STATEMENTS, SCHEMA_VERSION_1
 
 __all__ = [
+    "ConcurrencyConflictError",
     "DatabaseConnection",
     "ExecutionRepository",
     "IdempotencyConflictError",

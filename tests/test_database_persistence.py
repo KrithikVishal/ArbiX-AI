@@ -463,3 +463,248 @@ class TestAtomicRollbackOnDatabaseFailure:
             # DB has zero persisted execution/order/fill rows from the failed tx
             assert svc.list_executions("p-fail") == []
             assert ledger.reconcile(checked_at=ts).is_reconciled is True
+
+
+class TestMilestone631Blockers:
+    """Regression tests for the three Milestone 6.3.1 review blockers."""
+
+    def test_commit_failure_rolls_back_safely_and_preserves_original_error(
+        self, tmp_path: Path
+    ) -> None:
+        from app.database import ConcurrencyConflictError  # noqa: F401
+
+        db_path = tmp_path / "commit_fail.db"
+        ts = _now()
+
+        class _CommitFailProxy:
+            def __init__(self, real_conn: sqlite3.Connection, *, fail_rollback: bool = False) -> None:
+                self._real = real_conn
+                self.rollback_called = False
+                self._fail_rollback = fail_rollback
+
+            @property
+            def in_transaction(self) -> bool:
+                return self._real.in_transaction
+
+            def execute(self, sql: str, parameters: object = ()) -> sqlite3.Cursor:
+                normalized = sql.strip().upper()
+                if normalized.startswith("COMMIT"):
+                    raise sqlite3.OperationalError("simulated disk full during COMMIT")
+                if normalized.startswith("ROLLBACK"):
+                    self.rollback_called = True
+                    if self._fail_rollback:
+                        raise sqlite3.OperationalError("rollback also failed")
+                    return self._real.execute(sql, parameters)  # type: ignore[arg-type]
+                return self._real.execute(sql, parameters)  # type: ignore[arg-type]
+
+            def close(self) -> None:
+                self._real.close()
+
+        with DatabaseConnection(db_path) as db:
+            svc = PersistenceService(db)
+            svc.initialize()
+            ledger = PortfolioLedger(
+                "p-cf",
+                {"binance": {"USDT": Decimal("1000")}, "kraken": {"BTC": Decimal("0.02")}},
+                created_at=ts,
+            )
+            svc.save_initial_portfolio(ledger)
+            before_state = ledger.export_internal_state()
+
+            # 1) COMMIT fails, ROLLBACK succeeds -> original error raised, tx closed, state intact
+            real_conn = db.connect()
+            proxy = _CommitFailProxy(real_conn, fail_rollback=False)
+            db._conn = proxy  # type: ignore[assignment]
+            try:
+                with pytest.raises(sqlite3.OperationalError, match="disk full during COMMIT"):
+                    svc.execute_and_persist(
+                        config=_cfg(),
+                        request=PaperExecutionRequest(
+                            opportunity_id="opp-cf-1",
+                            risk_decision=_cross_eval(ts),
+                            requested_at=ts,
+                        ),
+                        live_ledger=ledger,
+                        order_books=_books(ts),
+                        execution_id="exec-cf-1",
+                        executed_at=ts,
+                        fee_schedule=_fees(),
+                    )
+                assert proxy.rollback_called is True
+                assert real_conn.in_transaction is False
+            finally:
+                db._conn = real_conn
+
+            assert ledger.export_internal_state() == before_state
+            assert svc.list_executions("p-cf") == []
+
+            # 2) COMMIT fails AND ROLLBACK fails -> original COMMIT error is NOT masked
+            proxy2 = _CommitFailProxy(real_conn, fail_rollback=True)
+            db._conn = proxy2  # type: ignore[assignment]
+            try:
+                with pytest.raises(sqlite3.OperationalError, match="disk full during COMMIT"):
+                    with db.transaction() as tx:
+                        tx.execute(
+                            "UPDATE portfolios SET entry_seq = 999 WHERE portfolio_id = 'p-cf';"
+                        )
+                assert proxy2.rollback_called is True
+            finally:
+                db._conn = real_conn
+                if real_conn.in_transaction:
+                    real_conn.execute("ROLLBACK;")
+
+    def _seed_executed_db(self, db_path: Path, ts: datetime) -> None:
+        with DatabaseConnection(db_path) as db:
+            svc = PersistenceService(db)
+            svc.initialize()
+            ledger = PortfolioLedger(
+                "p-rec-deep",
+                {"binance": {"USDT": Decimal("2000")}, "kraken": {"BTC": Decimal("0.05")}},
+                created_at=ts,
+            )
+            reserve_order = PaperOrder(
+                order_id="res-active-1",
+                opportunity_id="opp-res",
+                exchange_id="binance",
+                symbol="BTC/USDT",
+                side="buy",
+                order_type="market",
+                requested_quantity=Decimal("0.001"),
+                status="pending",
+                created_at=ts,
+                updated_at=ts,
+            )
+            ledger.reserve_for_order(
+                reserve_order,
+                estimated_price=Decimal("60000"),
+                fee_rate=Decimal("0.001"),
+                execution_id="exec-res",
+                timestamp=ts,
+            )
+            svc.save_initial_portfolio(ledger)
+            svc.execute_and_persist(
+                config=_cfg(),
+                request=PaperExecutionRequest(
+                    opportunity_id="opp-seed-1",
+                    risk_decision=_cross_eval(ts),
+                    requested_at=ts,
+                ),
+                live_ledger=ledger,
+                order_books=_books(ts),
+                execution_id="exec-seed-1",
+                executed_at=ts,
+                fee_schedule=_fees(),
+            )
+
+    @pytest.mark.parametrize(
+        "corrupt_sql,expected_match",
+        [
+            (
+                "UPDATE portfolio_positions SET cost_basis = '9999' WHERE portfolio_id = 'p-rec-deep' AND exchange_id = 'binance';",
+                "POSITION_AVG_PRICE_MISMATCH",
+            ),
+            (
+                "UPDATE portfolio_positions SET realized_pnl = '123' WHERE portfolio_id = 'p-rec-deep' AND exchange_id = 'binance';",
+                "REALIZED_PNL_MISMATCH",
+            ),
+            (
+                "UPDATE portfolio_reservations SET amount = '1' WHERE portfolio_id = 'p-rec-deep' AND order_id = 'res-active-1';",
+                "RESERVATION_MISMATCH",
+            ),
+            (
+                "INSERT INTO portfolio_settled_fills (portfolio_id, fill_id) VALUES ('p-rec-deep', 'ghost-fill-999');",
+                "SETTLED_FILL_MISMATCH",
+            ),
+            (
+                "DELETE FROM portfolio_settled_fills WHERE portfolio_id = 'p-rec-deep';",
+                "SETTLED_FILL_MISMATCH",
+            ),
+            (
+                "UPDATE portfolios SET entry_seq = 1 WHERE portfolio_id = 'p-rec-deep';",
+                "INVALID_ENTRY_SEQUENCE",
+            ),
+            (
+                "UPDATE portfolio_initial_balances SET amount = '5000' WHERE portfolio_id = 'p-rec-deep' AND exchange_id = 'binance';",
+                "INITIAL_BALANCE_MISMATCH",
+            ),
+        ],
+    )
+    def test_recovery_rejects_deep_corruption(
+        self, tmp_path: Path, corrupt_sql: str, expected_match: str
+    ) -> None:
+        db_path = tmp_path / f"corrupt_{expected_match}.db"
+        ts = _now()
+        self._seed_executed_db(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                tx.execute(corrupt_sql)
+            svc = PersistenceService(db)
+            with pytest.raises(RecoveryError, match=expected_match):
+                svc.load_portfolio("p-rec-deep")
+
+    def test_stale_concurrent_candidate_rejected_by_optimistic_concurrency_control(
+        self, tmp_path: Path
+    ) -> None:
+        from app.database import ConcurrencyConflictError
+
+        db_path = tmp_path / "occ.db"
+        ts = _now()
+        with DatabaseConnection(db_path) as db1, DatabaseConnection(db_path) as db2:
+            svc1 = PersistenceService(db1)
+            svc2 = PersistenceService(db2)
+            svc1.initialize()
+
+            live1 = PortfolioLedger(
+                "p-occ",
+                {"binance": {"USDT": Decimal("2000")}, "kraken": {"BTC": Decimal("0.05")}},
+                created_at=ts,
+            )
+            svc1.save_initial_portfolio(live1)
+
+            # Both processes/connections load the same base version (entry_seq == initial)
+            live2 = svc2.load_portfolio("p-occ")
+            assert live2.export_internal_state()["entry_seq"] == live1.export_internal_state()["entry_seq"]
+
+            # Process 1 commits exec-occ-1 (advances DB entry_seq)
+            exec1, _state1, replayed1 = svc1.execute_and_persist(
+                config=_cfg(),
+                request=PaperExecutionRequest(
+                    opportunity_id="opp-occ-1",
+                    risk_decision=_cross_eval(ts),
+                    requested_at=ts,
+                ),
+                live_ledger=live1,
+                order_books=_books(ts),
+                execution_id="exec-occ-1",
+                executed_at=ts,
+                fee_schedule=_fees(),
+            )
+            assert exec1.status == "completed"
+            assert replayed1 is False
+            state_after_1 = live1.export_internal_state()
+
+            # Process 2 tries to commit exec-occ-2 built on stale live2 -> MUST fail with OCC conflict
+            stale_before = live2.export_internal_state()
+            with pytest.raises(ConcurrencyConflictError, match="CONCURRENCY_CONFLICT"):
+                svc2.execute_and_persist(
+                    config=_cfg(),
+                    request=PaperExecutionRequest(
+                        opportunity_id="opp-occ-2",
+                        risk_decision=_cross_eval(ts),
+                        requested_at=ts,
+                    ),
+                    live_ledger=live2,
+                    order_books=_books(ts),
+                    execution_id="exec-occ-2",
+                    executed_at=ts,
+                    fee_schedule=_fees(),
+                )
+
+            # Stale live2 unchanged, DB unchanged (still only exec-occ-1), recovers cleanly
+            assert live2.export_internal_state() == stale_before
+            assert len(svc1.list_executions("p-occ")) == 1
+            recovered = svc1.load_portfolio("p-occ")
+            assert recovered.export_internal_state()["balances"] == state_after_1["balances"]
+            assert recovered.export_internal_state()["entry_seq"] == state_after_1["entry_seq"]
+            assert recovered.reconcile(checked_at=ts).is_reconciled is True
+
