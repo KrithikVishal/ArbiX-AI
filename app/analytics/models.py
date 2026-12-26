@@ -263,3 +263,196 @@ class PortfolioAnalyticsSnapshot(BaseModel):
     )
     def serialize_maps(self, value: MappingProxyType[str, Decimal]) -> dict[str, Decimal]:
         return dict(value)
+
+
+class ExecutionRates(BaseModel):
+    """Execution lifecycle rates with explicit denominators.
+
+    Rate definitions:
+        - ``completion_rate = completed_executions / total_executions``
+        - ``partial_execution_rate = partially_executed_executions / total_executions``
+        - ``failure_rate = failed_executions / total_executions``
+        - ``cancellation_rate = cancelled_executions / total_executions``
+        - ``residual_exposure_rate = executions_with_residual_exposure / total_executions``
+        - ``terminal_completion_rate = completed_executions / terminal_executions``
+          where ``terminal_executions = completed + failed + cancelled``.
+        All rates are ``None`` when their denominator is zero.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    total_executions: int = Field(default=0, ge=0)
+    terminal_executions: int = Field(default=0, ge=0)
+    pending_executions: int = Field(default=0, ge=0)
+    completed_executions: int = Field(default=0, ge=0)
+    partially_executed_executions: int = Field(default=0, ge=0)
+    failed_executions: int = Field(default=0, ge=0)
+    cancelled_executions: int = Field(default=0, ge=0)
+    executions_with_residual_exposure: int = Field(default=0, ge=0)
+    completion_rate: Decimal | None = None
+    partial_execution_rate: Decimal | None = None
+    failure_rate: Decimal | None = None
+    cancellation_rate: Decimal | None = None
+    residual_exposure_rate: Decimal | None = None
+    terminal_completion_rate: Decimal | None = None
+
+
+class DurationStatistics(BaseModel):
+    """Exact Decimal execution duration statistics (excludes missing durations)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    observation_count: int = Field(default=0, ge=0)
+    excluded_count: int = Field(default=0, ge=0)
+    average_seconds: Decimal | None = None
+    median_seconds: Decimal | None = None
+    min_seconds: Decimal | None = None
+    max_seconds: Decimal | None = None
+    p90_seconds: Decimal | None = None
+    p95_seconds: Decimal | None = None
+
+
+class FillRatioDistribution(BaseModel):
+    """Distribution of per-order fill ratios across standard buckets."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    zero: int = Field(default=0, ge=0)
+    gt_0_to_25: int = Field(default=0, ge=0)
+    gt_25_to_50: int = Field(default=0, ge=0)
+    gt_50_to_75: int = Field(default=0, ge=0)
+    gt_75_lt_100: int = Field(default=0, ge=0)
+    full_100: int = Field(default=0, ge=0)
+    invalid_or_unavailable: int = Field(default=0, ge=0)
+
+
+class OrderPerformanceMetric(BaseModel):
+    """Per-order execution performance metrics (exact Decimal)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    order_id: str
+    execution_id: str
+    exchange_id: str
+    symbol: str
+    side: str
+    status: str
+    requested_quantity: Decimal
+    filled_quantity: Decimal
+    unfilled_quantity: Decimal
+    fill_ratio: Decimal | None = None
+
+
+class ExecutionLegMetric(BaseModel):
+    """Per-leg fill metric preserving exchange, symbol, and side attribution."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    order_id: str
+    exchange_id: str
+    symbol: str
+    side: str
+    status: str
+    requested_quantity: Decimal
+    filled_quantity: Decimal
+    unfilled_quantity: Decimal
+    fill_ratio: Decimal | None = None
+
+
+class MultiLegExecutionQuality(BaseModel):
+    """Multi-leg execution quality evaluation (never sums across different symbols)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    execution_id: str
+    opportunity_id: str
+    status: str
+    outcome: str
+    legs_available: bool
+    leg_count: int = Field(default=0, ge=0)
+    filled_leg_count: int = Field(default=0, ge=0)
+    partially_filled_leg_count: int = Field(default=0, ge=0)
+    unfilled_leg_count: int = Field(default=0, ge=0)
+    all_legs_filled: bool | None = None
+    has_mixed_leg_fills: bool | None = None
+    least_filled_leg: ExecutionLegMetric | None = None
+    legs: tuple[ExecutionLegMetric, ...] = ()
+
+
+class SideOrderPerformance(BaseModel):
+    """Per-side order performance (never aggregates quantities across symbols)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    side: str
+    order_count: int = Field(default=0, ge=0)
+    fill_count: int = Field(default=0, ge=0)
+    fully_filled_orders: int = Field(default=0, ge=0)
+    partially_filled_orders: int = Field(default=0, ge=0)
+    unfilled_orders: int = Field(default=0, ge=0)
+    average_fill_ratio: Decimal | None = None
+
+
+class ExchangeOrderPerformance(BaseModel):
+    """Per-exchange order performance summary."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    exchange_id: str
+    order_count: int = Field(default=0, ge=0)
+    fill_count: int = Field(default=0, ge=0)
+    fully_filled_orders: int = Field(default=0, ge=0)
+    partially_filled_orders: int = Field(default=0, ge=0)
+    unfilled_orders: int = Field(default=0, ge=0)
+    average_fill_ratio: Decimal | None = None
+
+
+class SymbolOrderPerformance(BaseModel):
+    """Per-symbol order performance summary (single-symbol quantities only)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    symbol: str
+    order_count: int = Field(default=0, ge=0)
+    fill_count: int = Field(default=0, ge=0)
+    fully_filled_orders: int = Field(default=0, ge=0)
+    partially_filled_orders: int = Field(default=0, ge=0)
+    unfilled_orders: int = Field(default=0, ge=0)
+    requested_quantity: Decimal = Field(default=Decimal("0"))
+    filled_quantity: Decimal = Field(default=Decimal("0"))
+    unfilled_quantity: Decimal = Field(default=Decimal("0"))
+    average_fill_ratio: Decimal | None = None
+
+
+class ExecutionPerformanceReport(BaseModel):
+    """Top-level immutable Milestone 7.1 execution performance analytics report."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    portfolio_id: str
+    period_start: datetime | None = None
+    period_end: datetime | None = None
+    rates: ExecutionRates
+    duration_statistics: DurationStatistics
+    total_orders: int = Field(default=0, ge=0)
+    total_fills: int = Field(default=0, ge=0)
+    fully_filled_orders: int = Field(default=0, ge=0)
+    partially_filled_orders: int = Field(default=0, ge=0)
+    unfilled_orders: int = Field(default=0, ge=0)
+    average_fill_ratio: Decimal | None = None
+    fill_ratio_distribution: FillRatioDistribution
+    order_metrics: tuple[OrderPerformanceMetric, ...] = ()
+    multi_leg_quality: tuple[MultiLegExecutionQuality, ...] = ()
+    by_exchange: tuple[ExchangeOrderPerformance, ...] = ()
+    by_symbol: tuple[SymbolOrderPerformance, ...] = ()
+    by_side: tuple[SideOrderPerformance, ...] = ()
+    by_status: MappingProxyType[str, int] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    by_outcome: MappingProxyType[str, int] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    @field_serializer("by_status", "by_outcome")
+    def serialize_count_maps(self, value: MappingProxyType[str, int]) -> dict[str, int]:
+        return dict(value)

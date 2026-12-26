@@ -1,4 +1,4 @@
-"""Read-only analytics architecture and data access layer for ArbiX AI (Milestone 7.0)."""
+"""Read-only analytics architecture and execution performance layer (Milestones 7.0–7.1)."""
 
 from app.analytics.exceptions import (
     AnalyticsDataError,
@@ -6,20 +6,35 @@ from app.analytics.exceptions import (
     PortfolioNotFoundError,
 )
 from app.analytics.metrics import (
+    compute_average_decimal,
+    compute_duration_statistics,
     compute_execution_duration_seconds,
     compute_fill_ratio,
+    compute_fill_ratio_distribution,
+    compute_nearest_rank_percentile,
+    compute_rate,
     compute_unfilled_quantity,
 )
 from app.analytics.models import (
+    DurationStatistics,
     ExchangeAnalyticsBreakdown,
+    ExchangeOrderPerformance,
     ExecutionCounts,
+    ExecutionLegMetric,
+    ExecutionPerformanceReport,
+    ExecutionRates,
     ExecutionTimingRecord,
+    FillRatioDistribution,
     HistoricalBalanceRecord,
     HistoricalLedgerEntryRecord,
     HistoricalPositionRecord,
+    MultiLegExecutionQuality,
+    OrderPerformanceMetric,
     PortfolioAnalyticsSnapshot,
     QuantityBreakdown,
+    SideOrderPerformance,
     SymbolAnalyticsBreakdown,
+    SymbolOrderPerformance,
 )
 from app.analytics.repository import AnalyticsRepository
 from app.analytics.service import AnalyticsService
@@ -29,17 +44,32 @@ __all__ = [
     "AnalyticsError",
     "AnalyticsRepository",
     "AnalyticsService",
+    "DurationStatistics",
     "ExchangeAnalyticsBreakdown",
+    "ExchangeOrderPerformance",
     "ExecutionCounts",
+    "ExecutionLegMetric",
+    "ExecutionPerformanceReport",
+    "ExecutionRates",
     "ExecutionTimingRecord",
+    "FillRatioDistribution",
     "HistoricalBalanceRecord",
     "HistoricalLedgerEntryRecord",
     "HistoricalPositionRecord",
+    "MultiLegExecutionQuality",
+    "OrderPerformanceMetric",
     "PortfolioAnalyticsSnapshot",
     "PortfolioNotFoundError",
     "QuantityBreakdown",
+    "SideOrderPerformance",
     "SymbolAnalyticsBreakdown",
+    "SymbolOrderPerformance",
+    "compute_average_decimal",
+    "compute_duration_statistics",
     "compute_execution_duration_seconds",
     "compute_fill_ratio",
+    "compute_fill_ratio_distribution",
+    "compute_nearest_rank_percentile",
+    "compute_rate",
     "compute_unfilled_quantity",
 ]

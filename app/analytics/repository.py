@@ -179,7 +179,7 @@ class AnalyticsRepository:
             return []
         rows = conn.execute(
             """
-            SELECT order_id, exchange_id, symbol, side, requested_quantity, status
+            SELECT order_id, execution_id, exchange_id, symbol, side, requested_quantity, status
             FROM orders
             WHERE portfolio_id = ?
             ORDER BY created_at ASC, order_id ASC;
@@ -195,6 +195,7 @@ class AnalyticsRepository:
             out.append(
                 {
                     "order_id": str(r["order_id"]),
+                    "execution_id": str(r["execution_id"]),
                     "exchange_id": str(r["exchange_id"]),
                     "symbol": str(r["symbol"]),
                     "side": str(r["side"]),
@@ -213,7 +214,7 @@ class AnalyticsRepository:
             return []
         rows = conn.execute(
             """
-            SELECT fill_id, order_id, exchange_id, symbol, side,
+            SELECT fill_id, order_id, execution_id, exchange_id, symbol, side,
                    filled_quantity, fill_price, fee_amount, fee_currency, filled_at
             FROM fills
             WHERE portfolio_id = ?
@@ -234,6 +235,7 @@ class AnalyticsRepository:
                 {
                     "fill_id": str(r["fill_id"]),
                     "order_id": str(r["order_id"]),
+                    "execution_id": str(r["execution_id"]),
                     "exchange_id": str(r["exchange_id"]),
                     "symbol": str(r["symbol"]),
                     "side": str(r["side"]),

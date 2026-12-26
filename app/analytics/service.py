@@ -7,16 +7,32 @@ from decimal import Decimal
 from types import MappingProxyType
 
 from app.analytics.exceptions import PortfolioNotFoundError
-from app.analytics.metrics import compute_fill_ratio, compute_unfilled_quantity
+from app.analytics.metrics import (
+    compute_average_decimal,
+    compute_duration_statistics,
+    compute_fill_ratio,
+    compute_fill_ratio_distribution,
+    compute_rate,
+    compute_unfilled_quantity,
+)
 from app.analytics.models import (
     ExchangeAnalyticsBreakdown,
+    ExchangeOrderPerformance,
+    ExecutionLegMetric,
+    ExecutionPerformanceReport,
+    ExecutionRates,
     HistoricalBalanceRecord,
     HistoricalLedgerEntryRecord,
+    MultiLegExecutionQuality,
+    OrderPerformanceMetric,
     PortfolioAnalyticsSnapshot,
     QuantityBreakdown,
+    SideOrderPerformance,
     SymbolAnalyticsBreakdown,
+    SymbolOrderPerformance,
 )
 from app.analytics.repository import AnalyticsRepository
+from app.data.models import _normalize_utc_timestamp
 from app.database.connection import DatabaseConnection
 from app.trading.fees import parse_spot_symbol
 
@@ -252,3 +268,299 @@ class AnalyticsService:
                 until=until,
                 limit=limit,
             )
+
+    def get_execution_performance_report(
+        self,
+        portfolio_id: str,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> ExecutionPerformanceReport:
+        """Compute a read-only Milestone 7.1 execution performance report.
+
+        Reads executions, orders, and fills in a single consistent SQLite read
+        snapshot. Supports optional UTC time-period filtering on ``started_at``.
+        Never aggregates quantities across different symbols and never treats
+        missing durations or zero-quantity orders as zero values.
+        """
+        period_start = _normalize_utc_timestamp(since) if since is not None else None
+        period_end = _normalize_utc_timestamp(until) if until is not None else None
+
+        with self._db.read_transaction() as conn:
+            if not self._repo.portfolio_exists(conn, portfolio_id):
+                raise PortfolioNotFoundError(
+                    f"PORTFOLIO_NOT_FOUND: portfolio '{portfolio_id}' does not exist."
+                )
+            all_timings = self._repo.list_execution_timings(conn, portfolio_id)
+            all_orders = self._repo.list_orders_for_analytics(conn, portfolio_id)
+            all_fills = self._repo.list_fills_for_analytics(conn, portfolio_id)
+
+        # Optional time-window filter on execution started_at
+        timings = [
+            t
+            for t in all_timings
+            if (period_start is None or t.started_at >= period_start)
+            and (period_end is None or t.started_at <= period_end)
+        ]
+        included_exec_ids = {t.execution_id for t in timings}
+        orders = [o for o in all_orders if str(o["execution_id"]) in included_exec_ids]
+        fills = [f for f in all_fills if str(f["execution_id"]) in included_exec_ids]
+
+        # Execution counts & rates
+        total_exec = len(timings)
+        by_status: dict[str, int] = {}
+        by_outcome: dict[str, int] = {}
+        completed = 0
+        partial = 0
+        failed = 0
+        cancelled = 0
+        pending = 0
+        residual_exp = 0
+
+        for t in timings:
+            by_status[t.status] = by_status.get(t.status, 0) + 1
+            by_outcome[t.outcome] = by_outcome.get(t.outcome, 0) + 1
+            if t.status == "completed":
+                completed += 1
+            elif t.status == "partially_executed":
+                partial += 1
+            elif t.status == "failed":
+                failed += 1
+            elif t.status == "cancelled":
+                cancelled += 1
+            elif t.status == "pending":
+                pending += 1
+            if t.has_residual_exposure:
+                residual_exp += 1
+
+        terminal_exec = completed + failed + cancelled
+        rates = ExecutionRates(
+            total_executions=total_exec,
+            terminal_executions=terminal_exec,
+            pending_executions=pending,
+            completed_executions=completed,
+            partially_executed_executions=partial,
+            failed_executions=failed,
+            cancelled_executions=cancelled,
+            executions_with_residual_exposure=residual_exp,
+            completion_rate=compute_rate(completed, total_exec),
+            partial_execution_rate=compute_rate(partial, total_exec),
+            failure_rate=compute_rate(failed, total_exec),
+            cancellation_rate=compute_rate(cancelled, total_exec),
+            residual_exposure_rate=compute_rate(residual_exp, total_exec),
+            terminal_completion_rate=compute_rate(completed, terminal_exec),
+        )
+
+        duration_stats = compute_duration_statistics([t.duration_seconds for t in timings])
+
+        # Group fills by order_id for exact per-order metrics
+        filled_qty_by_order: dict[str, Decimal] = {}
+        fill_count_by_order: dict[str, int] = {}
+        for f in fills:
+            oid = str(f["order_id"])
+            f_qty: Decimal = f["filled_quantity"]  # type: ignore[assignment]
+            filled_qty_by_order[oid] = filled_qty_by_order.get(oid, Decimal("0")) + f_qty
+            fill_count_by_order[oid] = fill_count_by_order.get(oid, 0) + 1
+
+        order_metrics: list[OrderPerformanceMetric] = []
+        valid_ratios: list[Decimal] = []
+        all_ratios: list[Decimal | None] = []
+        fully_filled = 0
+        partially_filled = 0
+        unfilled = 0
+
+        orders_by_exec: dict[str, list[OrderPerformanceMetric]] = {}
+        ex_groups: dict[str, list[OrderPerformanceMetric]] = {}
+        sym_groups: dict[str, list[OrderPerformanceMetric]] = {}
+        side_groups: dict[str, list[OrderPerformanceMetric]] = {}
+
+        for o in orders:
+            oid = str(o["order_id"])
+            exec_id = str(o["execution_id"])
+            ex = str(o["exchange_id"]).lower()
+            sym = str(o["symbol"]).upper()
+            side = str(o["side"]).lower()
+            status = str(o["status"])
+            req_qty: Decimal = o["requested_quantity"]  # type: ignore[assignment]
+            fill_qty = filled_qty_by_order.get(oid, Decimal("0"))
+            unfilled_qty = compute_unfilled_quantity(req_qty, fill_qty)
+            ratio = compute_fill_ratio(fill_qty, req_qty)
+
+            if req_qty > Decimal("0") and fill_qty == req_qty:
+                fully_filled += 1
+            elif fill_qty > Decimal("0") and req_qty > Decimal("0") and fill_qty < req_qty:
+                partially_filled += 1
+            else:
+                unfilled += 1
+
+            all_ratios.append(ratio)
+            if ratio is not None:
+                valid_ratios.append(ratio)
+
+            metric = OrderPerformanceMetric(
+                order_id=oid,
+                execution_id=exec_id,
+                exchange_id=ex,
+                symbol=sym,
+                side=side,
+                status=status,
+                requested_quantity=req_qty,
+                filled_quantity=fill_qty,
+                unfilled_quantity=unfilled_qty,
+                fill_ratio=ratio,
+            )
+            order_metrics.append(metric)
+            orders_by_exec.setdefault(exec_id, []).append(metric)
+            ex_groups.setdefault(ex, []).append(metric)
+            sym_groups.setdefault(sym, []).append(metric)
+            side_groups.setdefault(side, []).append(metric)
+
+        # Multi-leg execution quality (never sums quantities across symbols)
+        multi_leg_quality: list[MultiLegExecutionQuality] = []
+        for t in timings:
+            exec_orders = orders_by_exec.get(t.execution_id, [])
+            if not exec_orders:
+                multi_leg_quality.append(
+                    MultiLegExecutionQuality(
+                        execution_id=t.execution_id,
+                        opportunity_id=t.opportunity_id,
+                        status=t.status,
+                        outcome=t.outcome,
+                        legs_available=False,
+                        leg_count=0,
+                    )
+                )
+                continue
+
+            legs: list[ExecutionLegMetric] = []
+            l_filled = 0
+            l_partial = 0
+            l_unfilled = 0
+            for om in exec_orders:
+                leg = ExecutionLegMetric(
+                    order_id=om.order_id,
+                    exchange_id=om.exchange_id,
+                    symbol=om.symbol,
+                    side=om.side,
+                    status=om.status,
+                    requested_quantity=om.requested_quantity,
+                    filled_quantity=om.filled_quantity,
+                    unfilled_quantity=om.unfilled_quantity,
+                    fill_ratio=om.fill_ratio,
+                )
+                legs.append(leg)
+                if om.requested_quantity > Decimal("0") and om.filled_quantity == om.requested_quantity:
+                    l_filled += 1
+                elif om.filled_quantity > Decimal("0") and om.requested_quantity > Decimal("0") and om.filled_quantity < om.requested_quantity:
+                    l_partial += 1
+                else:
+                    l_unfilled += 1
+
+            comparable_legs = [lg for lg in legs if lg.fill_ratio is not None]
+            least_leg = (
+                min(comparable_legs, key=lambda lg: (lg.fill_ratio, lg.order_id))  # type: ignore[arg-type]
+                if comparable_legs
+                else None
+            )
+            all_filled_flag = l_filled == len(legs)
+            any_filled = any(lg.filled_quantity > Decimal("0") for lg in legs)
+            any_unfilled = any(lg.unfilled_quantity > Decimal("0") for lg in legs)
+            mixed_flag = any_filled and any_unfilled
+
+            multi_leg_quality.append(
+                MultiLegExecutionQuality(
+                    execution_id=t.execution_id,
+                    opportunity_id=t.opportunity_id,
+                    status=t.status,
+                    outcome=t.outcome,
+                    legs_available=True,
+                    leg_count=len(legs),
+                    filled_leg_count=l_filled,
+                    partially_filled_leg_count=l_partial,
+                    unfilled_leg_count=l_unfilled,
+                    all_legs_filled=all_filled_flag,
+                    has_mixed_leg_fills=mixed_flag,
+                    least_filled_leg=least_leg,
+                    legs=tuple(legs),
+                )
+            )
+
+        def _classify_group(
+            group: list[OrderPerformanceMetric],
+        ) -> tuple[int, int, int, int, Decimal | None]:
+            fc = sum(fill_count_by_order.get(m.order_id, 0) for m in group)
+            ff = sum(1 for m in group if m.requested_quantity > Decimal("0") and m.filled_quantity == m.requested_quantity)
+            pf = sum(1 for m in group if m.filled_quantity > Decimal("0") and m.requested_quantity > Decimal("0") and m.filled_quantity < m.requested_quantity)
+            uf = len(group) - ff - pf
+            rats = [m.fill_ratio for m in group if m.fill_ratio is not None]
+            return fc, ff, pf, uf, compute_average_decimal(rats)
+
+        by_exchange = tuple(
+            ExchangeOrderPerformance(
+                exchange_id=ex,
+                order_count=len(grp),
+                fill_count=vals[0],
+                fully_filled_orders=vals[1],
+                partially_filled_orders=vals[2],
+                unfilled_orders=vals[3],
+                average_fill_ratio=vals[4],
+            )
+            for ex in sorted(ex_groups.keys())
+            for grp in (ex_groups[ex],)
+            for vals in (_classify_group(grp),)
+        )
+
+        by_symbol = tuple(
+            SymbolOrderPerformance(
+                symbol=sym,
+                order_count=len(grp),
+                fill_count=vals[0],
+                fully_filled_orders=vals[1],
+                partially_filled_orders=vals[2],
+                unfilled_orders=vals[3],
+                requested_quantity=sum((m.requested_quantity for m in grp), Decimal("0")),
+                filled_quantity=sum((m.filled_quantity for m in grp), Decimal("0")),
+                unfilled_quantity=sum((m.unfilled_quantity for m in grp), Decimal("0")),
+                average_fill_ratio=vals[4],
+            )
+            for sym in sorted(sym_groups.keys())
+            for grp in (sym_groups[sym],)
+            for vals in (_classify_group(grp),)
+        )
+
+        by_side = tuple(
+            SideOrderPerformance(
+                side=side,
+                order_count=len(grp),
+                fill_count=vals[0],
+                fully_filled_orders=vals[1],
+                partially_filled_orders=vals[2],
+                unfilled_orders=vals[3],
+                average_fill_ratio=vals[4],
+            )
+            for side in sorted(side_groups.keys())
+            for grp in (side_groups[side],)
+            for vals in (_classify_group(grp),)
+        )
+
+        return ExecutionPerformanceReport(
+            portfolio_id=portfolio_id,
+            period_start=period_start,
+            period_end=period_end,
+            rates=rates,
+            duration_statistics=duration_stats,
+            total_orders=len(orders),
+            total_fills=len(fills),
+            fully_filled_orders=fully_filled,
+            partially_filled_orders=partially_filled,
+            unfilled_orders=unfilled,
+            average_fill_ratio=compute_average_decimal(valid_ratios),
+            fill_ratio_distribution=compute_fill_ratio_distribution(all_ratios),
+            order_metrics=tuple(order_metrics),
+            multi_leg_quality=tuple(multi_leg_quality),
+            by_exchange=by_exchange,
+            by_symbol=by_symbol,
+            by_side=by_side,
+            by_status=MappingProxyType(by_status),
+            by_outcome=MappingProxyType(by_outcome),
+        )
