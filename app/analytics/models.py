@@ -638,3 +638,160 @@ class PortfolioProfitabilityReport(BaseModel):
     def serialize_maps(self, value: MappingProxyType[str, Decimal]) -> dict[str, Decimal]:
         return dict(value)
 
+
+class BalanceSnapshotPoint(BaseModel):
+    """Single ledger-entry balance transition for one ``(exchange_id, currency)`` pair."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    seq_index: int = Field(..., ge=0)
+    entry_id: str
+    timestamp: datetime
+    exchange_id: str
+    currency: str
+    entry_type: str
+    entry_amount: Decimal
+    delta_total: Decimal
+    delta_available: Decimal
+    delta_reserved: Decimal
+    total_after: Decimal
+    available_after: Decimal
+    reserved_after: Decimal
+    is_trade_balance_movement: bool
+    is_reservation_movement: bool
+    execution_id: str | None = None
+    order_id: str | None = None
+    fill_id: str | None = None
+
+    @field_validator("timestamp", mode="before")
+    @classmethod
+    def validate_timestamp(cls, value: object) -> datetime:
+        return _normalize_utc_timestamp(value)
+
+
+class CurrencyBalanceMovementSummary(BaseModel):
+    """Per-currency balance movement summary (never mixes currencies).
+
+    Represents per-currency balance movements (including base-asset inventory
+    movements such as BTC/ETH as well as quote currencies). Does NOT represent
+    profit, fiat cash flow, or portfolio equity.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    currency: str
+    initial_allocation: Decimal = Field(default=Decimal("0"))
+    initial_allocations_in_period: Decimal = Field(default=Decimal("0"))
+    opening_total: Decimal = Field(default=Decimal("0"))
+    opening_available: Decimal = Field(default=Decimal("0"))
+    opening_reserved: Decimal = Field(default=Decimal("0"))
+    closing_total: Decimal = Field(default=Decimal("0"))
+    closing_available: Decimal = Field(default=Decimal("0"))
+    closing_reserved: Decimal = Field(default=Decimal("0"))
+    trade_credits: Decimal = Field(default=Decimal("0"))
+    trade_debits: Decimal = Field(default=Decimal("0"))
+    fees: Decimal = Field(default=Decimal("0"))
+    net_trade_balance_movement: Decimal = Field(default=Decimal("0"))
+    net_balance_change: Decimal = Field(default=Decimal("0"))
+    total_reserved_delta: Decimal = Field(default=Decimal("0"))
+    total_released_delta: Decimal = Field(default=Decimal("0"))
+    realized_pnl_memo: Decimal = Field(default=Decimal("0"))
+    trade_movement_event_count: int = Field(default=0, ge=0)
+    reservation_event_count: int = Field(default=0, ge=0)
+
+
+class ExchangeBalanceHistory(BaseModel):
+    """Historical balance movement summary and optional snapshots for ``(exchange_id, currency)``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    exchange_id: str
+    currency: str
+    initial_allocation: Decimal = Field(default=Decimal("0"))
+    movement_summary: CurrencyBalanceMovementSummary
+    snapshots: tuple[BalanceSnapshotPoint, ...] = ()
+
+
+class ReservationReconciliationEntry(BaseModel):
+    """Order-level reservation reconciliation record for ``(exchange_id, currency, order_id)``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    order_id: str
+    exchange_id: str
+    currency: str
+    reconstructed_amount: Decimal
+    persisted_amount: Decimal
+    diff: Decimal
+    matched: bool
+
+
+class BalanceReconciliationEntry(BaseModel):
+    """Full-history reconciliation record for ``(exchange_id, currency)``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    exchange_id: str
+    currency: str
+    reconstructed_total: Decimal
+    reconstructed_available: Decimal
+    reconstructed_reserved: Decimal
+    persisted_total: Decimal
+    persisted_available: Decimal
+    persisted_reserved: Decimal
+    total_diff: Decimal
+    available_diff: Decimal
+    reserved_diff: Decimal
+    matched: bool
+
+
+class HistoricalBalanceReconciliationReport(BaseModel):
+    """Full-history reconciliation summary (all flags True on every returned report)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    reconciled: bool
+    initial_balances_matched: bool
+    entry_seq_matched: bool
+    reservations_matched: bool
+    fill_ledger_matched: bool
+    realized_pnl_adjustments_matched: bool
+    checked_pairs: int = Field(default=0, ge=0)
+    mismatched_pairs: int = Field(default=0, ge=0)
+    entries: tuple[BalanceReconciliationEntry, ...] = ()
+    reservation_entries: tuple[ReservationReconciliationEntry, ...] = ()
+    issues: tuple[str, ...] = ()
+
+
+class HistoricalBalanceReport(BaseModel):
+    """Top-level immutable Milestone 7.3 historical balance and movement analytics report."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    portfolio_id: str
+    schema_version: int = Field(..., ge=0)
+    period_start: datetime | None = None
+    period_end: datetime | None = None
+    entry_seq: int = Field(..., ge=0)
+    total_ledger_entries_replayed: int = Field(..., ge=0)
+    period_ledger_entries: int = Field(..., ge=0)
+    timestamps_monotonic: bool
+    initial_allocations_by_exchange_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    initial_allocations_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    movements_by_currency: tuple[CurrencyBalanceMovementSummary, ...] = ()
+    exchange_histories: tuple[ExchangeBalanceHistory, ...] = ()
+    reconciliation: HistoricalBalanceReconciliationReport
+    data_limitations: tuple[str, ...] = ()
+
+    @field_serializer(
+        "initial_allocations_by_exchange_currency",
+        "initial_allocations_by_currency",
+    )
+    def serialize_alloc_maps(self, value: MappingProxyType[str, Decimal]) -> dict[str, Decimal]:
+        return dict(value)
+
+

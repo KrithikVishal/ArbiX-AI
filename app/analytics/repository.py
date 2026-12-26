@@ -415,3 +415,260 @@ class AnalyticsRepository:
             except PersistenceError as exc:
                 raise AnalyticsDataError(str(exc)) from exc
         return out
+
+    # ------------------------------------------------------------------
+    # Milestone 7.3 raw read-only readers (no silent dict overwriting)
+    # ------------------------------------------------------------------
+
+    def get_portfolio_metadata(
+        self,
+        conn: sqlite3.Connection,
+        portfolio_id: str,
+    ) -> dict[str, object] | None:
+        if not _table_exists(conn, "portfolios"):
+            return None
+        row = conn.execute(
+            """
+            SELECT portfolio_id, created_at, updated_at, entry_seq
+            FROM portfolios
+            WHERE portfolio_id = ?;
+            """,
+            (portfolio_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            created_at = text_to_utc_datetime(row["created_at"], "created_at")
+            updated_at = text_to_utc_datetime(row["updated_at"], "updated_at")
+        except PersistenceError as exc:
+            raise AnalyticsDataError(str(exc)) from exc
+        return {
+            "portfolio_id": str(row["portfolio_id"]),
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "entry_seq": int(row["entry_seq"]),
+        }
+
+    def list_raw_initial_balances(
+        self,
+        conn: sqlite3.Connection,
+        portfolio_id: str,
+    ) -> list[dict[str, object]]:
+        if not _table_exists(conn, "portfolio_initial_balances"):
+            return []
+        rows = conn.execute(
+            """
+            SELECT rowid, exchange_id, currency, amount
+            FROM portfolio_initial_balances
+            WHERE portfolio_id = ?
+            ORDER BY rowid ASC;
+            """,
+            (portfolio_id,),
+        ).fetchall()
+        out: list[dict[str, object]] = []
+        for r in rows:
+            try:
+                amount = text_to_decimal(r["amount"], "amount")
+            except PersistenceError as exc:
+                raise AnalyticsDataError(
+                    f"INVALID_INITIAL_BALANCE: {exc}",
+                    details={"exchange_id": str(r["exchange_id"]), "currency": str(r["currency"])},
+                ) from exc
+            out.append(
+                {
+                    "rowid": int(r["rowid"]),
+                    "exchange_id": str(r["exchange_id"]),
+                    "currency": str(r["currency"]),
+                    "amount": amount,
+                }
+            )
+        return out
+
+    def list_raw_current_balances(
+        self,
+        conn: sqlite3.Connection,
+        portfolio_id: str,
+    ) -> list[dict[str, object]]:
+        if not _table_exists(conn, "portfolio_balances"):
+            return []
+        rows = conn.execute(
+            """
+            SELECT rowid, exchange_id, currency, total, available, reserved, updated_at
+            FROM portfolio_balances
+            WHERE portfolio_id = ?
+            ORDER BY rowid ASC;
+            """,
+            (portfolio_id,),
+        ).fetchall()
+        out: list[dict[str, object]] = []
+        for r in rows:
+            try:
+                total = text_to_decimal(r["total"], "total")
+                available = text_to_decimal(r["available"], "available")
+                reserved = text_to_decimal(r["reserved"], "reserved")
+                updated_at = text_to_utc_datetime(r["updated_at"], "updated_at")
+            except PersistenceError as exc:
+                raise AnalyticsDataError(
+                    f"INVALID_BALANCE_RECORD: {exc}",
+                    details={"exchange_id": str(r["exchange_id"]), "currency": str(r["currency"])},
+                ) from exc
+            out.append(
+                {
+                    "rowid": int(r["rowid"]),
+                    "exchange_id": str(r["exchange_id"]),
+                    "currency": str(r["currency"]),
+                    "total": total,
+                    "available": available,
+                    "reserved": reserved,
+                    "updated_at": updated_at,
+                }
+            )
+        return out
+
+    def list_raw_reservations(
+        self,
+        conn: sqlite3.Connection,
+        portfolio_id: str,
+    ) -> list[dict[str, object]]:
+        if not _table_exists(conn, "portfolio_reservations"):
+            return []
+        rows = conn.execute(
+            """
+            SELECT rowid, order_id, exchange_id, currency, amount
+            FROM portfolio_reservations
+            WHERE portfolio_id = ?
+            ORDER BY rowid ASC;
+            """,
+            (portfolio_id,),
+        ).fetchall()
+        out: list[dict[str, object]] = []
+        for r in rows:
+            try:
+                amount = text_to_decimal(r["amount"], "amount")
+            except PersistenceError as exc:
+                raise AnalyticsDataError(
+                    f"RESERVATION_RECONCILIATION_FAILED: {exc}",
+                    details={"order_ids": (str(r["order_id"]),)},
+                ) from exc
+            out.append(
+                {
+                    "rowid": int(r["rowid"]),
+                    "order_id": str(r["order_id"]),
+                    "exchange_id": str(r["exchange_id"]),
+                    "currency": str(r["currency"]),
+                    "amount": amount,
+                }
+            )
+        return out
+
+    def list_raw_settled_fill_ids(
+        self,
+        conn: sqlite3.Connection,
+        portfolio_id: str,
+    ) -> list[str]:
+        if not _table_exists(conn, "portfolio_settled_fills"):
+            return []
+        rows = conn.execute(
+            """
+            SELECT fill_id
+            FROM portfolio_settled_fills
+            WHERE portfolio_id = ?
+            ORDER BY rowid ASC;
+            """,
+            (portfolio_id,),
+        ).fetchall()
+        return [str(r["fill_id"]) for r in rows]
+
+    def list_orders_metadata(
+        self,
+        conn: sqlite3.Connection,
+        portfolio_id: str,
+    ) -> list[dict[str, str]]:
+        if not _table_exists(conn, "orders"):
+            return []
+        rows = conn.execute(
+            """
+            SELECT order_id, execution_id, exchange_id, symbol, side
+            FROM orders
+            WHERE portfolio_id = ?
+            ORDER BY rowid ASC;
+            """,
+            (portfolio_id,),
+        ).fetchall()
+        return [
+            {
+                "order_id": str(r["order_id"]),
+                "execution_id": str(r["execution_id"]),
+                "exchange_id": str(r["exchange_id"]),
+                "symbol": str(r["symbol"]),
+                "side": str(r["side"]),
+            }
+            for r in rows
+        ]
+
+    def list_executions_rowid_order(
+        self,
+        conn: sqlite3.Connection,
+        portfolio_id: str,
+    ) -> list[tuple[int, str]]:
+        if not _table_exists(conn, "executions"):
+            return []
+        rows = conn.execute(
+            """
+            SELECT rowid, execution_id
+            FROM executions
+            WHERE portfolio_id = ?
+            ORDER BY rowid ASC;
+            """,
+            (portfolio_id,),
+        ).fetchall()
+        return [(int(r["rowid"]), str(r["execution_id"])) for r in rows]
+
+    def list_raw_fills(
+        self,
+        conn: sqlite3.Connection,
+        portfolio_id: str,
+    ) -> list[dict[str, object]]:
+        """Read every persisted fill independently of executions (no INNER JOIN)."""
+        if not _table_exists(conn, "fills"):
+            return []
+        rows = conn.execute(
+            """
+            SELECT rowid, fill_id, order_id, execution_id, exchange_id, symbol, side,
+                   filled_quantity, fill_price, fee_amount, fee_currency, filled_at
+            FROM fills
+            WHERE portfolio_id = ?
+            ORDER BY rowid ASC;
+            """,
+            (portfolio_id,),
+        ).fetchall()
+        out: list[dict[str, object]] = []
+        for r in rows:
+            try:
+                filled_qty = text_to_decimal(r["filled_quantity"], "filled_quantity")
+                fill_price = text_to_decimal(r["fill_price"], "fill_price")
+                fee_amount = text_to_decimal(r["fee_amount"], "fee_amount")
+                filled_at = text_to_utc_datetime(r["filled_at"], "filled_at")
+            except PersistenceError as exc:
+                raise AnalyticsDataError(
+                    f"INVALID_FILL: {exc}",
+                    details={"fill_id": str(r["fill_id"])},
+                ) from exc
+            out.append(
+                {
+                    "rowid": int(r["rowid"]),
+                    "fill_id": str(r["fill_id"]),
+                    "order_id": str(r["order_id"]),
+                    "execution_id": str(r["execution_id"]),
+                    "exchange_id": str(r["exchange_id"]),
+                    "symbol": str(r["symbol"]),
+                    "side": str(r["side"]),
+                    "filled_quantity": filled_qty,
+                    "fill_price": fill_price,
+                    "fee_amount": fee_amount,
+                    "fee_currency": str(r["fee_currency"]),
+                    "filled_at": filled_at,
+                }
+            )
+        return out
+
