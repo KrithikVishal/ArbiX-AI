@@ -30,6 +30,8 @@ from app.analytics.research_models import (
 )
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_BARE_SCHEME_RE = re.compile(r"(https?)(://)", re.IGNORECASE)
+_BARE_WWW_RE = re.compile(r"\b(www)(\.)", re.IGNORECASE)
 
 
 def _escape_md_cell(value: object) -> str:
@@ -44,6 +46,8 @@ def _escape_md_cell(value: object) -> str:
     text = text.replace("!", "\\!")
     text = text.replace("[", "\\[").replace("]", "\\]")
     text = text.replace("(", "\\(").replace(")", "\\)")
+    text = _BARE_SCHEME_RE.sub(r"\1\\\2", text)
+    text = _BARE_WWW_RE.sub(r"\1\\\2", text)
     if text.startswith("#"):
         text = "\\" + text
     return text

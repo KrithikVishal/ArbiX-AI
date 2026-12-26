@@ -356,8 +356,8 @@ def test_markdown_escaping_neutralizes_links_images_and_table_injection() -> Non
         assert forbidden not in md
 
     # Escaped literal representations ARE present and readable
-    assert "\\[click\\]\\(https://evil.example\\)" in md
-    assert "\\!\\[tracker\\]\\(https://evil.example/px.png\\)" in md
+    assert "\\[click\\]\\(https\\://evil.example\\)" in md
+    assert "\\!\\[tracker\\]\\(https\\://evil.example/px.png\\)" in md
     assert "\\[reflink\\]\\[r1\\]" in md
     assert "&lt;img src=x onerror=alert\\(1\\)&gt;" in md
     assert "a\\|b c d" in md
@@ -370,3 +370,82 @@ def test_markdown_escaping_neutralizes_links_images_and_table_injection() -> Non
     parsed = json.loads(render_research_json(report))
     assert parsed["report_sha256"] == report.report_sha256
     assert link_payload in parsed["payload"]["performance_summary"]["net_pnl_mark_to_market"]["source_refs"][0]
+
+
+def test_markdown_escaping_neutralizes_bare_autolinks() -> None:
+    from app.analytics.research_models import AnnotatedMetric, ResearchReport
+
+    bt, vr, _ = _build_full_fixtures()
+    svc = ResearchAnalyticsService()
+    bare_https = "https://evil.example/path"
+    bare_http = "http://evil.example"
+    bare_www = "www.evil.example"
+    bare_www_upper = "WWW.EVIL.EXAMPLE"
+
+    base_report = svc.build_report(
+        backtest_result=bt,
+        validation_report=vr,
+        provenance=OperationalProvenance(
+            generated_at_utc=_ts(10),
+            source_db_path=f"/tmp/{bare_https}",
+            engine_version=f"{bare_http} {bare_www}",
+        ),
+    )
+    bad_metric = AnnotatedMetric(
+        value=Decimal("10"),
+        status="available",
+        unit="USDT",
+        formula_id="net_pnl_mark_to_market",
+        source_refs=(f"src:{bare_https}", f"ref:{bare_www}"),
+        warning=f"see {bare_http} and {bare_www_upper}",
+    )
+    new_perf = base_report.payload.performance_summary.model_copy(
+        update={"net_pnl_mark_to_market": bad_metric}
+    )
+    new_breakdowns = {
+        **dict(base_report.payload.breakdowns),
+        "expected_profit_by_execution": {
+            f"exec-{bare_www}": {
+                "evaluated_net_profit": Decimal("5"),
+                "currency": "USDT",
+                "basis": f"origin {bare_https}",
+            }
+        },
+        "native_balances_by_venue": {
+            f"binance:{bare_http}": Decimal("100"),
+        },
+    }
+    new_payload = base_report.payload.model_copy(
+        update={
+            "performance_summary": new_perf,
+            "breakdowns": new_breakdowns,
+            "warnings": (
+                f"WARN_URL {bare_https} {bare_http} {bare_www}",
+            ),
+        }
+    )
+    report = ResearchReport.build(payload=new_payload, provenance=base_report.provenance)
+    md = render_research_markdown(report)
+
+    # No active bare autolink sequences anywhere in Markdown output
+    for forbidden in ("https://", "http://", "www.evil.example", "WWW.EVIL.EXAMPLE"):
+        assert forbidden not in md
+
+    # Escaped readable forms remain present
+    assert "https\\://evil.example/path" in md
+    assert "http\\://evil.example" in md
+    assert "www\\.evil.example" in md
+    assert "WWW\\.EVIL.EXAMPLE" in md
+    assert "WARN_URL" in md
+    assert "net_pnl_mark_to_market" in md
+    assert report.report_sha256 in md
+
+    # JSON output retains original unmodified values and digest
+    parsed = json.loads(render_research_json(report))
+    assert parsed["report_sha256"] == report.report_sha256
+    assert parsed["provenance"]["source_db_path"] == f"/tmp/{bare_https}"
+    assert parsed["payload"]["performance_summary"]["net_pnl_mark_to_market"]["warning"] == (
+        f"see {bare_http} and {bare_www_upper}"
+    )
+    assert f"src:{bare_https}" in parsed["payload"]["performance_summary"]["net_pnl_mark_to_market"]["source_refs"]
+    assert parsed["payload"]["warnings"] == [f"WARN_URL {bare_https} {bare_http} {bare_www}"]
