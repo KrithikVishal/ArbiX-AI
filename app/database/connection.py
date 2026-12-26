@@ -154,3 +154,24 @@ class DatabaseConnection:
                     # or cannot execute ROLLBACK cleanly.
                     pass
             raise
+
+    @contextmanager
+    def read_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Execute reads inside a consistent, read-only SQLite snapshot.
+
+        Uses ``BEGIN;`` (deferred read transaction) rather than ``BEGIN IMMEDIATE``
+        so recovery never acquires a write lock or mutates database state.
+        """
+        conn = self.connect()
+        conn.execute("BEGIN;")
+        try:
+            yield conn
+            if conn.in_transaction:
+                conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+            raise

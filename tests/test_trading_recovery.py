@@ -1,4 +1,4 @@
-"""Comprehensive offline tests for Milestone 6.4 recovery-integrated paper trading session."""
+"""Comprehensive offline tests for Milestones 6.4–6.4.1 recovery-integrated paper trading session."""
 
 from __future__ import annotations
 
@@ -25,7 +25,12 @@ from app.risk.policy import RiskPolicy
 from app.strategies.opportunity import CrossExchangeOpportunity
 from app.trading.config import PaperTradingConfig
 from app.trading.engine import PaperExecutionRequest
-from app.trading.exceptions import ExecutionValidationError, PaperTradingDisabledError
+from app.trading.exceptions import (
+    ExecutionValidationError,
+    InvalidExecutionRequestError,
+    PaperTradingDisabledError,
+)
+from app.trading.portfolio import PortfolioLedger
 from app.trading.session import PersistentPaperTradingSession
 
 
@@ -130,7 +135,6 @@ class TestSessionStartupAndRecovery:
             assert session.portfolio_id == "p-new"
             assert session.execution_history == ()
 
-            # Attempting start_new again for the same portfolio_id must fail without overwriting
             with pytest.raises(PersistenceError, match="already exists"):
                 PersistentPaperTradingSession.start_new(
                     config=_cfg(),
@@ -153,7 +157,6 @@ class TestSessionStartupAndRecovery:
                     portfolio_id="ghost-portfolio",
                     fee_schedule=_fees(),
                 )
-            # Confirm no empty portfolio was silently created
             with pytest.raises(RecoveryError, match="PORTFOLIO_NOT_FOUND"):
                 svc.load_portfolio("ghost-portfolio")
 
@@ -200,11 +203,10 @@ class TestSessionStartupAndRecovery:
             assert r2.lifecycle_stage == "persisted"
             assert r2.replayed is False
 
-            before_internal = s1.portfolio_ledger.export_internal_state()
+            before_internal = s1.export_state()
             before_history = s1.execution_history
-            before_entry_count = len(s1.portfolio_ledger.entries)
+            before_entry_count = len(s1.entries)
 
-        # Simulate restart #1
         with DatabaseConnection(db_path) as db2:
             svc2 = PersistenceService(db2)
             s2 = PersistentPaperTradingSession.recover(
@@ -213,11 +215,10 @@ class TestSessionStartupAndRecovery:
                 portfolio_id="p-restart-64",
                 fee_schedule=_fees(),
             )
-            assert s2.portfolio_ledger.export_internal_state() == before_internal
+            assert s2.export_state() == before_internal
             assert s2.execution_history == before_history
             assert s2.reconcile(checked_at=t2).is_reconciled is True
 
-        # Simulate repeated restart #2: zero new ledger entries or modifications
         with DatabaseConnection(db_path) as db3:
             svc3 = PersistenceService(db3)
             s3 = PersistentPaperTradingSession.recover(
@@ -226,8 +227,8 @@ class TestSessionStartupAndRecovery:
                 portfolio_id="p-restart-64",
                 fee_schedule=_fees(),
             )
-            assert len(s3.portfolio_ledger.entries) == before_entry_count
-            assert s3.portfolio_ledger.export_internal_state() == before_internal
+            assert len(s3.entries) == before_entry_count
+            assert s3.export_state() == before_internal
             assert s3.execution_history == before_history
 
 
@@ -258,7 +259,7 @@ class TestRestartDuplicateAndFailureSafety:
                 req, order_books=_books(ts), execution_id="exec-dup-1", executed_at=ts
             )
             assert first.replayed is False
-            entry_count = len(s1.portfolio_ledger.entries)
+            entry_count = len(s1.entries)
             bal_before = s1.snapshot(now=ts).balances["binance:USDT"].total
 
         with DatabaseConnection(db_path) as db2:
@@ -269,7 +270,6 @@ class TestRestartDuplicateAndFailureSafety:
                 portfolio_id="p-dup-64",
                 fee_schedule=_fees(),
             )
-            # 1) Retry identical execution_id + payload -> idempotent replay, no new entries
             replay = s2.execute_approved(
                 req, order_books=_books(ts), execution_id="exec-dup-1", executed_at=ts
             )
@@ -277,10 +277,9 @@ class TestRestartDuplicateAndFailureSafety:
             assert replay.lifecycle_stage == "persisted"
             assert replay.execution == first.execution
             assert len(s2.execution_history) == 1
-            assert len(s2.portfolio_ledger.entries) == entry_count
+            assert len(s2.entries) == entry_count
             assert s2.snapshot(now=ts).balances["binance:USDT"].total == bal_before
 
-            # 2) Same execution_id with conflicting payload -> IdempotencyConflictError
             with pytest.raises(IdempotencyConflictError, match="IDEMPOTENCY_CONFLICT"):
                 s2.execute_approved(
                     PaperExecutionRequest(
@@ -293,13 +292,12 @@ class TestRestartDuplicateAndFailureSafety:
                     executed_at=ts,
                 )
 
-            # 3) Different execution_id reusing same opportunity_id produces duplicate fill_id -> rejected
             with pytest.raises(ExecutionValidationError, match="DUPLICATE_FILL_SETTLEMENT"):
                 s2.execute_approved(
                     req, order_books=_books(ts), execution_id="exec-new-same-fills", executed_at=ts
                 )
             assert len(s2.execution_history) == 1
-            assert len(s2.portfolio_ledger.entries) == entry_count
+            assert len(s2.entries) == entry_count
             assert s2.reconcile(checked_at=ts).is_reconciled is True
 
     def test_failed_persistence_leaves_in_memory_session_and_history_unchanged(
@@ -322,7 +320,7 @@ class TestRestartDuplicateAndFailureSafety:
                 created_at=ts,
                 fee_schedule=_fees(),
             )
-            before_state = session.portfolio_ledger.export_internal_state()
+            before_state = session.export_state()
 
             original_insert = exec_repo.insert_execution
 
@@ -342,11 +340,10 @@ class TestRestartDuplicateAndFailureSafety:
                     executed_at=ts,
                 )
 
-            assert session.portfolio_ledger.export_internal_state() == before_state
+            assert session.export_state() == before_state
             assert session.execution_history == ()
             assert svc.list_executions("p-pfail-64") == []
 
-            # Restore and retry safely — succeeds cleanly!
             exec_repo.insert_execution = original_insert  # type: ignore[method-assign]
             recovered_exec = session.execute_approved(
                 PaperExecutionRequest(
@@ -393,3 +390,163 @@ class TestRestartDuplicateAndFailureSafety:
                     portfolio_id="p-bad-64",
                     fee_schedule=_fees(),
                 )
+
+
+class TestMilestone641ConstructionAndAtomicRecovery:
+    """Regression tests for Milestone 6.4.1 factory-controlled construction and read-snapshot recovery."""
+
+    def test_direct_construction_and_forged_ledger_are_rejected(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "factory.db"
+        ts = _now()
+        with DatabaseConnection(db_path) as db:
+            svc = PersistenceService(db)
+            valid = PersistentPaperTradingSession.start_new(
+                config=_cfg(),
+                persistence=svc,
+                portfolio_id="p-factory",
+                initial_balances={"binance": {"USDT": Decimal("1000")}},
+                created_at=ts,
+                fee_schedule=_fees(),
+            )
+            # Public API does not expose mutable PortfolioLedger
+            assert not hasattr(valid, "portfolio_ledger")
+
+            # Forged ledger with matching portfolio_id and entry_seq
+            forged = PortfolioLedger(
+                "p-factory",
+                {"binance": {"USDT": Decimal("999999")}},
+                created_at=ts,
+            )
+            assert forged.export_internal_state()["entry_seq"] == valid.export_state()["entry_seq"]
+
+            with pytest.raises(InvalidExecutionRequestError, match="start_new"):
+                PersistentPaperTradingSession(
+                    config=_cfg(),
+                    persistence=svc,
+                    portfolio_ledger=forged,
+                    fee_schedule=_fees(),
+                )
+
+    def test_recovery_uses_consistent_read_snapshot_despite_concurrent_commit(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "snapshot.db"
+        t1 = _now()
+        t2 = t1 + timedelta(seconds=5)
+
+        with DatabaseConnection(db_path) as db_writer, DatabaseConnection(db_path) as db_reader:
+            writer_svc = PersistenceService(db_writer)
+            reader_svc = PersistenceService(db_reader)
+
+            writer_session = PersistentPaperTradingSession.start_new(
+                config=_cfg(),
+                persistence=writer_svc,
+                portfolio_id="p-snap",
+                initial_balances={
+                    "binance": {"USDT": Decimal("2000")},
+                    "kraken": {"BTC": Decimal("0.05")},
+                },
+                created_at=t1,
+                fee_schedule=_fees(),
+            )
+            writer_session.execute_approved(
+                PaperExecutionRequest(
+                    opportunity_id="opp-s1", risk_decision=_cross_eval(t1), requested_at=t1
+                ),
+                order_books=_books(t1),
+                execution_id="exec-s1",
+                executed_at=t1,
+            )
+
+            # Inject a concurrent commit on db_writer right after reader starts
+            # loading portfolio_state (inside reader's BEGIN; read snapshot).
+            original_list_executions = reader_svc._execution_repo.list_executions
+            concurrent_committed = False
+
+            def _list_with_concurrent_write(conn, portfolio_id: str):
+                nonlocal concurrent_committed
+                if not concurrent_committed:
+                    concurrent_committed = True
+                    writer_session.execute_approved(
+                        PaperExecutionRequest(
+                            opportunity_id="opp-s2",
+                            risk_decision=_cross_eval(t2),
+                            requested_at=t2,
+                        ),
+                        order_books=_books(t2),
+                        execution_id="exec-s2",
+                        executed_at=t2,
+                    )
+                return original_list_executions(conn, portfolio_id)
+
+            reader_svc._execution_repo.list_executions = _list_with_concurrent_write  # type: ignore[method-assign]
+
+            # Under a single WAL read snapshot, reader MUST see ONLY exec-s1 consistently
+            # (both ledger state AND execution_history match snapshot 1 — no mixed result!).
+            recovered = PersistentPaperTradingSession.recover(
+                config=_cfg(),
+                persistence=reader_svc,
+                portfolio_id="p-snap",
+                fee_schedule=_fees(),
+            )
+            assert concurrent_committed is True
+            assert [e.execution_id for e in recovered.execution_history] == ["exec-s1"]
+            assert recovered.snapshot(now=t1).balances["binance:USDT"].total == Decimal("1400")
+            assert recovered.reconcile(checked_at=t1).is_reconciled is True
+
+            # Subsequent fresh recovery sees both exec-s1 and exec-s2 consistently
+            reader_svc._execution_repo.list_executions = original_list_executions  # type: ignore[method-assign]
+            recovered2 = PersistentPaperTradingSession.recover(
+                config=_cfg(),
+                persistence=reader_svc,
+                portfolio_id="p-snap",
+                fee_schedule=_fees(),
+            )
+            assert [e.execution_id for e in recovered2.execution_history] == [
+                "exec-s1",
+                "exec-s2",
+            ]
+            assert recovered2.snapshot(now=t2).balances["binance:USDT"].total == Decimal("800")
+
+    def test_recovery_uses_read_only_deferred_transaction(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "readonly.db"
+        ts = _now()
+        with DatabaseConnection(db_path) as db:
+            svc = PersistenceService(db)
+            PersistentPaperTradingSession.start_new(
+                config=_cfg(),
+                persistence=svc,
+                portfolio_id="p-ro",
+                initial_balances={"binance": {"USDT": Decimal("500")}},
+                created_at=ts,
+                fee_schedule=_fees(),
+            )
+
+            seen_begins: list[str] = []
+            real_conn = db.connect()
+
+            class _SpyConn:
+                @property
+                def in_transaction(self) -> bool:
+                    return real_conn.in_transaction
+
+                def execute(self, sql: str, parameters: object = ()):
+                    stripped = sql.strip().upper()
+                    if stripped.startswith("BEGIN"):
+                        seen_begins.append(stripped)
+                    return real_conn.execute(sql, parameters)  # type: ignore[arg-type]
+
+            db._conn = _SpyConn()  # type: ignore[assignment]
+            try:
+                recovered = PersistentPaperTradingSession.recover(
+                    config=_cfg(),
+                    persistence=svc,
+                    portfolio_id="p-ro",
+                    fee_schedule=_fees(),
+                )
+            finally:
+                db._conn = real_conn
+
+            assert recovered.portfolio_id == "p-ro"
+            assert "BEGIN;" in seen_begins
+            assert not any("IMMEDIATE" in b for b in seen_begins)

@@ -1,23 +1,20 @@
-"""Recovery-integrated offline paper-trading session (Milestone 6.4).
+"""Recovery-integrated offline paper-trading session (Milestones 6.4–6.4.1).
 
 Connects ``PaperTradingEngine``, ``PortfolioLedger``, and ``PersistenceService``
-with an explicit startup/recovery boundary and strict lifecycle:
+with factory-controlled construction, atomic read-snapshot recovery, and strict
+lifecycle:
 
     Created -> Risk Approved -> Executed -> Settled -> Persisted
 
 Safety guarantees:
-- Starting a new portfolio (``start_new``) and resuming an existing portfolio
-  (``recover``) are strictly separate operations.
-- ``recover`` never creates a fresh portfolio when missing, never overwrites
-  persisted state, never modifies ledger entries, and rejects any failed
-  integrity or reconciliation check with ``RecoveryError``.
-- ``execute_approved`` delegates atomically to ``PersistenceService.execute_and_persist``:
+- Direct construction of ``PersistentPaperTradingSession(...)`` is rejected;
+  usable sessions can only be created via ``start_new()`` or ``recover()``.
+- No unrestricted mutable ``PortfolioLedger`` reference is exposed publicly.
+- ``recover()`` loads both the ledger and execution history from one consistent,
+  read-only SQLite snapshot and runs all Milestone 6.3.1–6.3.3 integrity checks.
+- ``execute_approved()`` delegates atomically to ``PersistenceService.execute_and_persist``:
   in-memory portfolio state and execution history advance ONLY after SQLite
   ``COMMIT`` succeeds.
-- Duplicate ``execution_id`` retries are idempotent for identical payloads and
-  fail with ``IdempotencyConflictError`` for conflicting payloads.
-- Duplicate ``fill_id`` values are rejected across restarts by both the
-  restored ``settled_fill_ids`` set and SQLite uniqueness constraints.
 """
 
 from __future__ import annotations
@@ -37,6 +34,7 @@ from app.trading.exceptions import InvalidExecutionRequestError, PaperTradingDis
 from app.trading.models import PaperExecution, PaperOrder
 from app.trading.portfolio import (
     PortfolioLedger,
+    PortfolioLedgerEntry,
     PortfolioReconciliationReport,
     PortfolioState,
     PortfolioSummary,
@@ -49,6 +47,9 @@ ExecutionLifecycleStage = Literal[
     "settled",
     "persisted",
 ]
+
+# Private sentinel enforcing that sessions are constructed only via start_new() or recover().
+_SESSION_FACTORY_TOKEN = object()
 
 
 class PersistedExecutionResult(BaseModel):
@@ -63,7 +64,10 @@ class PersistedExecutionResult(BaseModel):
 
 
 class PersistentPaperTradingSession:
-    """Deterministic, restart-safe offline paper-trading session."""
+    """Deterministic, restart-safe offline paper-trading session.
+
+    Must be constructed exclusively via :meth:`start_new` or :meth:`recover`.
+    """
 
     def __init__(
         self,
@@ -75,7 +79,14 @@ class PersistentPaperTradingSession:
         fee_schedule: FeeSchedule | None = None,
         fixed_fee_rate: Decimal | None = None,
         fixed_adverse_slippage_percent: Decimal | None = None,
+        _factory_token: object | None = None,
     ) -> None:
+        if _factory_token is not _SESSION_FACTORY_TOKEN:
+            raise InvalidExecutionRequestError(
+                "PersistentPaperTradingSession cannot be constructed directly; "
+                "use PersistentPaperTradingSession.start_new() or "
+                "PersistentPaperTradingSession.recover()."
+            )
         if not isinstance(config, PaperTradingConfig):
             raise InvalidExecutionRequestError(
                 f"config must be a PaperTradingConfig instance, got {type(config).__name__}."
@@ -138,6 +149,7 @@ class PersistentPaperTradingSession:
             fee_schedule=fee_schedule,
             fixed_fee_rate=fixed_fee_rate,
             fixed_adverse_slippage_percent=fixed_adverse_slippage_percent,
+            _factory_token=_SESSION_FACTORY_TOKEN,
         )
 
     @classmethod
@@ -151,18 +163,17 @@ class PersistentPaperTradingSession:
         fixed_fee_rate: Decimal | None = None,
         fixed_adverse_slippage_percent: Decimal | None = None,
     ) -> "PersistentPaperTradingSession":
-        """Initialize the database, load, validate, and resume an existing portfolio.
+        """Initialize the database and recover portfolio + history in one read snapshot.
 
-        Never creates a new portfolio on missing or corrupted state, and never
-        writes or repairs persisted financial records.
+        Never creates a new portfolio on missing or corrupted state, never uses
+        a write transaction for recovery reads, and never modifies financial records.
         """
         if not isinstance(config, PaperTradingConfig) or not config.enabled:
             raise PaperTradingDisabledError(
                 "Paper trading must be explicitly enabled before recovering a session."
             )
         persistence.initialize()
-        ledger = persistence.load_portfolio(portfolio_id)
-        history = persistence.list_executions(portfolio_id)
+        ledger, history = persistence.load_portfolio_snapshot(portfolio_id)
         return cls(
             config=config,
             persistence=persistence,
@@ -171,6 +182,7 @@ class PersistentPaperTradingSession:
             fee_schedule=fee_schedule,
             fixed_fee_rate=fixed_fee_rate,
             fixed_adverse_slippage_percent=fixed_adverse_slippage_percent,
+            _factory_token=_SESSION_FACTORY_TOKEN,
         )
 
     @property
@@ -182,16 +194,22 @@ class PersistentPaperTradingSession:
         return self._persistence
 
     @property
-    def portfolio_ledger(self) -> PortfolioLedger:
-        return self._portfolio_ledger
-
-    @property
     def portfolio_id(self) -> str:
         return self._portfolio_ledger.portfolio_id
 
     @property
+    def entries(self) -> tuple[PortfolioLedgerEntry, ...]:
+        """Immutable tuple copy of the portfolio's ledger entries."""
+        return self._portfolio_ledger.entries
+
+    @property
     def execution_history(self) -> tuple[PaperExecution, ...]:
+        """Immutable tuple copy of persisted executions."""
         return tuple(self._execution_history)
+
+    def export_state(self) -> dict[str, object]:
+        """Return an isolated deep copy of the internal portfolio ledger state."""
+        return self._portfolio_ledger.export_internal_state()
 
     def execute_approved(
         self,

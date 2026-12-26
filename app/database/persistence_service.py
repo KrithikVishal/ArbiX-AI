@@ -348,24 +348,32 @@ class PersistenceService:
             )
 
     def load_portfolio(self, portfolio_id: str) -> PortfolioLedger:
-        """Restore and independently validate a persisted portfolio from SQLite.
+        """Restore and independently validate a persisted portfolio from SQLite."""
+        ledger, _executions = self.load_portfolio_snapshot(portfolio_id)
+        return ledger
 
-        Validates:
-        - Exact ledger sequence continuity (no gaps, duplicates, or missing entries).
-        - Bidirectional consistency across ``fills``, ``portfolio_settled_fills``,
-          and per-fill ledger accounting entries.
-        - Independent reconstruction of every position (all 8 accounting fields)
-          by replaying persisted executions through ``PortfolioLedger.settle_execution``.
-        - ``initial_balances`` vs. ``initial_balance`` ledger entries.
-        - Full ``PortfolioLedger.reconcile()`` invariants.
+    def load_portfolio_snapshot(
+        self, portfolio_id: str
+    ) -> tuple[PortfolioLedger, list[PaperExecution]]:
+        """Restore portfolio ledger and execution history from one consistent read snapshot.
 
-        Raises ``RecoveryError`` on any discrepancy; never silently repairs data.
+        Uses a read-only ``BEGIN;`` snapshot (never a write transaction) so a
+        concurrent writer committing between queries cannot produce a mixed
+        portfolio/history result. Runs all Milestone 6.3.1–6.3.3 integrity checks
+        within that snapshot. Raises ``RecoveryError`` on any discrepancy.
         """
-        conn = self._db.connect()
-        data = self._portfolio_repo.load_portfolio_state(conn, portfolio_id)
+        with self._db.read_transaction() as conn:
+            return self._load_portfolio_snapshot_from_conn(conn, portfolio_id)
+
+    def _load_portfolio_snapshot_from_conn(
+        self,
+        conn: object,
+        portfolio_id: str,
+    ) -> tuple[PortfolioLedger, list[PaperExecution]]:
+        data = self._portfolio_repo.load_portfolio_state(conn, portfolio_id)  # type: ignore[arg-type]
         if data is None:
             raise RecoveryError(f"PORTFOLIO_NOT_FOUND: portfolio '{portfolio_id}' does not exist.")
-        entries = self._ledger_repo.list_entries(conn, portfolio_id)
+        entries = self._ledger_repo.list_entries(conn, portfolio_id)  # type: ignore[arg-type]
         settled_fill_ids: set[str] = data["settled_fill_ids"]  # type: ignore[assignment]
         persisted_entry_seq = int(data["entry_seq"])  # type: ignore[arg-type]
 
@@ -576,7 +584,7 @@ class PersistenceService:
                     )
 
         try:
-            return PortfolioLedger.from_persisted_state(
+            ledger = PortfolioLedger.from_persisted_state(
                 portfolio_id=data["portfolio_id"],  # type: ignore[arg-type]
                 created_at=data["created_at"],  # type: ignore[arg-type]
                 updated_at=data["updated_at"],  # type: ignore[arg-type]
@@ -593,6 +601,7 @@ class PersistenceService:
             raise RecoveryError(
                 f"Failed to recover portfolio '{portfolio_id}': {exc}"
             ) from exc
+        return ledger, persisted_executions
 
     def load_execution(self, portfolio_id: str, execution_id: str) -> PaperExecution | None:
         conn = self._db.connect()
