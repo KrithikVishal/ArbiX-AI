@@ -8,6 +8,9 @@ Environmental limitations:
     Reported throughput and memory numbers reflect this specific host environment,
     Python allocator behavior, filesystem speed, and synthetic two-venue snapshot
     workload. They are NOT universal production latency or memory guarantees.
+    ``tracemalloc`` starts after dataset generation (measures replay-phase Python
+    allocations only); ``generate_synthetic_l2_dataset()`` accumulates events in
+    memory before writing, so this script does not claim end-to-end bounded memory.
 
 Usage:
     python3 scripts/benchmark_replay.py --events 10000
@@ -191,7 +194,7 @@ def run_replay_benchmark(
             "throughput_events_per_sec": round(throughput, 2),
             "peak_scheduler_buffer": result.peak_scheduler_buffer,
             "max_reorder_buffer_events": max_reorder_buffer_events,
-            "peak_tracemalloc_bytes": peak_tracemalloc,
+            "replay_phase_peak_tracemalloc_bytes": peak_tracemalloc,
             "peak_rss_kb": peak_rss_kb,
             "ambiguity_count": result.ambiguity_count,
             "late_dropped_events": result.late_dropped_events,
@@ -201,7 +204,11 @@ def run_replay_benchmark(
             "platform": platform.platform(),
             "limitations": (
                 "Measured on this host VM with synthetic two-venue L2 snapshots and no "
-                "order execution callbacks; not a universal production guarantee."
+                "order execution callbacks; not a universal production guarantee. "
+                "replay_phase_peak_tracemalloc_bytes starts after dataset generation and "
+                "measures replay-phase Python allocations only. "
+                "generate_synthetic_l2_dataset() accumulates all synthetic events in memory "
+                "before writing; this benchmark does not claim end-to-end bounded memory."
             ),
         }
 

@@ -3,17 +3,20 @@
 Covers:
 - Deterministic reproducibility across repeated runs with real executions.
 - Data corruption: truncated gzip partition, tampered manifest, duplicate records.
-- Market-data failures: missing snapshot, venue outage (stale leg), price spike recovery,
-  L2 sequence gap under resync_on_snapshot.
-- Risk and execution safety: failed risk reauthorization and stale books never mutate portfolio.
-- Persistence reliability: SQLite rollback on mid-commit failure, stale concurrent writer
-  rejection (optimistic concurrency control), and post-recovery reconciliation.
+- Market-data failures: missing venue snapshot, venue outage (stale leg),
+  unsynchronized cross-exchange venue skew, price spike and recovery, L2 sequence
+  gap under resync_on_snapshot.
+- Risk and execution safety: failed risk reauthorization and invalid/stale books
+  never mutate the portfolio.
+- Persistence reliability: SQLite rollback on mid-commit failure, real optimistic
+  concurrency rejection across two independent sessions, and atomic os.replace
+  crash recovery boundary.
 """
 
 from __future__ import annotations
 
 import json
-import sqlite3
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -331,11 +334,10 @@ def test_l2_gap_resync_recovery_keeps_book_blocked_until_fresh_snapshot() -> Non
     assert ms.total_resync_count == 1
 
 
-def test_sqlite_rollback_and_stale_concurrent_writer_rejected(tmp_path: Path) -> None:
-    from app.database.connection import ConcurrencyConflictError
+def test_sqlite_transaction_rollback_preserves_state(tmp_path: Path) -> None:
     from app.trading.portfolio import PortfolioLedger
 
-    db_path = tmp_path / "persist_fault.db"
+    db_path = tmp_path / "persist_rollback.db"
     db = DatabaseConnection(db_path)
     persistence = PersistenceService(db)
     persistence.initialize()
@@ -343,7 +345,6 @@ def test_sqlite_rollback_and_stale_concurrent_writer_rejected(tmp_path: Path) ->
     ledger = PortfolioLedger("p1", {"binance": {"USDT": Decimal("1000")}}, created_at=t0)
     persistence.save_initial_portfolio(ledger)
 
-    # Transaction failure must roll back cleanly without mutating DB state.
     with pytest.raises(RuntimeError, match="INJECTED_SQLITE_FAULT"):
         with db.transaction() as conn:
             conn.execute(
@@ -356,10 +357,319 @@ def test_sqlite_rollback_and_stale_concurrent_writer_rejected(tmp_path: Path) ->
     assert not hist
     assert recovered.reconcile().is_reconciled is True
     assert recovered.snapshot().total_equity["USDT"] == Decimal("1000")
-
     with db.read_transaction() as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS cnt FROM ledger_entries WHERE portfolio_id = ?",
             ("p1",),
         ).fetchone()
         assert row is not None and row["cnt"] == 1
+
+
+def test_real_optimistic_concurrency_conflict_across_independent_sessions(tmp_path: Path) -> None:
+    from app.data.models import OrderBookSnapshot
+    from app.database.connection import ConcurrencyConflictError
+    from app.risk.integration import evaluate_opportunity
+    from app.risk.models import RiskContext
+    from app.trading.engine import PaperExecutionRequest
+    from app.trading.session import PersistentPaperTradingSession
+
+    db_path = tmp_path / "concurrent.db"
+    t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    avail = {
+        "binance": {"USDT": Decimal("5000"), "BTC": Decimal("0")},
+        "kraken": {"USDT": Decimal("5000"), "BTC": Decimal("0.5")},
+    }
+    fees = _fees()
+    paper_cfg = PaperTradingConfig(
+        enabled=True,
+        starting_balance=Decimal("10000"),
+        max_order_book_age_seconds=10,
+    )
+
+    p_init = PersistenceService(DatabaseConnection(db_path))
+    PersistentPaperTradingSession.start_new(
+        config=paper_cfg,
+        persistence=p_init,
+        portfolio_id="conc-p",
+        initial_balances=avail,
+        created_at=t0,
+        fee_schedule=fees,
+        fixed_fee_rate=Decimal("0.001"),
+    )
+
+    # Recover the exact same portfolio state through two independent session instances.
+    p1 = PersistenceService(DatabaseConnection(db_path))
+    p2 = PersistenceService(DatabaseConnection(db_path))
+    s1 = PersistentPaperTradingSession.recover(
+        config=paper_cfg,
+        persistence=p1,
+        portfolio_id="conc-p",
+        fee_schedule=fees,
+        fixed_fee_rate=Decimal("0.001"),
+    )
+    s2 = PersistentPaperTradingSession.recover(
+        config=paper_cfg,
+        persistence=p2,
+        portfolio_id="conc-p",
+        fee_schedule=fees,
+        fixed_fee_rate=Decimal("0.001"),
+    )
+
+    buy_book = OrderBookSnapshot(
+        exchange="binance",
+        symbol="BTC/USDT",
+        bids=(OrderBookLevel(price=Decimal("59990"), quantity=Decimal("1")),),
+        asks=(OrderBookLevel(price=Decimal("60000"), quantity=Decimal("1")),),
+        timestamp=t0,
+    )
+    sell_book = OrderBookSnapshot(
+        exchange="kraken",
+        symbol="BTC/USDT",
+        bids=(OrderBookLevel(price=Decimal("61200"), quantity=Decimal("1")),),
+        asks=(OrderBookLevel(price=Decimal("61210"), quantity=Decimal("1")),),
+        timestamp=t0,
+    )
+    strategy = CrossExchangeArbitrageEngine(fees, min_profit_percent=Decimal("0.30"))
+    constraints = _constraints()
+    opp = strategy.evaluate_direction(
+        symbol="BTC/USDT",
+        buy_exchange="binance",
+        sell_exchange="kraken",
+        buy_book=buy_book,
+        sell_book=sell_book,
+        quote_amount=Decimal("600"),
+        buy_constraints=constraints,
+        sell_constraints=constraints,
+        available_balances=avail,
+        now=t0,
+    )
+    evaluated = evaluate_opportunity(
+        opp,
+        RiskEngine(_policy()),
+        RiskContext(currency="USDT", daily_pnl=Decimal("0"), open_exposure=Decimal("0")),
+        now=t0,
+    )
+    assert evaluated.risk_assessment.approved is True
+
+    req1 = PaperExecutionRequest(opportunity_id="conc-opp-1", risk_decision=evaluated, requested_at=t0)
+    req2 = PaperExecutionRequest(opportunity_id="conc-opp-2", risk_decision=evaluated, requested_at=t0)
+
+    # First session commits a valid execution.
+    res1 = s1.execute_approved(
+        req1,
+        order_books={("binance", "BTC/USDT"): buy_book, ("kraken", "BTC/USDT"): sell_book},
+        execution_id="conc-exec-1",
+        executed_at=t0,
+    )
+    assert res1.lifecycle_stage == "persisted"
+
+    # Second (stale) session must be rejected by real optimistic concurrency control.
+    with pytest.raises(ConcurrencyConflictError):
+        s2.execute_approved(
+            req2,
+            order_books={("binance", "BTC/USDT"): buy_book, ("kraken", "BTC/USDT"): sell_book},
+            execution_id="conc-exec-2",
+            executed_at=t0,
+        )
+
+    # Persisted state retains only session 1's execution and reconciles cleanly.
+    final_ledger, final_hist = PersistenceService(DatabaseConnection(db_path)).load_portfolio_snapshot("conc-p")
+    assert len(final_hist) == 1
+    assert final_hist[0].execution_id == "conc-exec-1"
+    assert final_ledger.reconcile().is_reconciled is True
+
+
+def test_os_replace_failure_during_checkpoint_leaves_db_ahead_and_cleans_tmp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.replay.checkpoint import CheckpointIntegrityError
+
+    ds_root = tmp_path / "historical"
+    replay_root = tmp_path / "replays"
+    t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    events = [
+        _snap("binance", "BTC/USDT", t0, "59990", "60000", capture_seq=1),
+        _snap("kraken", "BTC/USDT", t0, "61200", "61210", capture_seq=2),
+        _snap("binance", "BTC/USDT", t0 + timedelta(seconds=1), "60500", "60510", capture_seq=3),
+    ]
+    manifest_sha = _write_ds(ds_root, "ds_os_replace", events)
+    avail = {
+        "binance": {"USDT": Decimal("5000"), "BTC": Decimal("0")},
+        "kraken": {"USDT": Decimal("5000"), "BTC": Decimal("0.5")},
+    }
+    fees = _fees()
+    strategy = CrossExchangeArbitrageEngine(fees, min_profit_percent=Decimal("0.30"))
+    cfg = ReplayConfig(
+        dataset_id="ds_os_replace",
+        dataset_manifest_sha256=manifest_sha,
+        scope="cross_exchange",
+        exchanges=("binance", "kraken"),
+        symbols=("BTC/USDT",),
+        sync=SyncConfig(max_book_age_seconds=Decimal("5"), max_venue_skew_ms=1000),
+        limits=ReplayLimits(max_reorder_buffer_events=20, max_reorder_window_ms=0),
+    )
+    engine = ReplayEngine(
+        replay_config=cfg,
+        paper_config=PaperTradingConfig(enabled=True, starting_balance=Decimal("10000"), max_order_book_age_seconds=10),
+        risk_engine=RiskEngine(_policy()),
+        dataset_root=ds_root,
+        replay_root=replay_root,
+        initial_balances=avail,
+        portfolio_id="os-replace-p",
+        fee_schedule=fees,
+        fixed_fee_rate=Decimal("0.001"),
+    )
+
+    real_replace = os.replace
+    replace_calls = 0
+
+    def _fail_second_replace(src, dst) -> None:
+        nonlocal replace_calls
+        replace_calls += 1
+        if replace_calls == 2:
+            raise OSError("SIMULATED_OS_REPLACE_FAILURE")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_second_replace)
+    with pytest.raises(OSError, match="SIMULATED_OS_REPLACE_FAILURE"):
+        engine.run(
+            run_id="os_replace_run",
+            candidate_generator=_make_gen(strategy, avail, _constraints()),
+            checkpoint_every_events=1,
+        )
+
+    monkeypatch.setattr(os, "replace", real_replace)
+    run_dir = replay_root / engine.spec.replay_spec_id / "os_replace_run"
+    ckpt_dir = run_dir / "checkpoints"
+    ckpt_1 = ckpt_dir / "ckpt_00000001.json"
+    assert ckpt_1.is_file()
+    assert not (ckpt_dir / "ckpt_00000002.json").exists()
+    # Temp file cleaned up on failure.
+    assert not list(ckpt_dir.glob(".tmp_ckpt_*"))
+
+    # DB has the committed execution from event 2 while ckpt_1 is at event 1.
+    ledger, hist = PersistenceService(DatabaseConnection(run_dir / "replay.db")).load_portfolio_snapshot("os-replace-p")
+    assert len(hist) >= 1
+    assert ledger.reconcile().is_reconciled is True
+
+    with pytest.raises(CheckpointIntegrityError, match="DB_AHEAD_OF_CHECKPOINT_OPERATOR_REQUIRED"):
+        engine.resume(
+            run_id="os_replace_run",
+            checkpoint_path=ckpt_1,
+            candidate_generator=_make_gen(strategy, avail, _constraints()),
+        )
+
+
+def test_missing_venue_snapshot_and_venue_skew_block_execution_without_mutation(tmp_path: Path) -> None:
+    ds_root = tmp_path / "historical"
+    replay_root = tmp_path / "replays"
+    t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    avail = {
+        "binance": {"USDT": Decimal("5000"), "BTC": Decimal("0")},
+        "kraken": {"USDT": Decimal("5000"), "BTC": Decimal("0.5")},
+    }
+    fees = _fees()
+    strategy = CrossExchangeArbitrageEngine(fees, min_profit_percent=Decimal("0.30"))
+
+    # 1. Missing venue snapshot (only binance present; kraken never initialized).
+    sha_miss = _write_ds(ds_root, "ds_miss_venue", [_snap("binance", "BTC/USDT", t0, "59990", "60000", capture_seq=1)])
+    cfg_miss = ReplayConfig(
+        dataset_id="ds_miss_venue",
+        dataset_manifest_sha256=sha_miss,
+        scope="cross_exchange",
+        exchanges=("binance", "kraken"),
+        symbols=("BTC/USDT",),
+        sync=SyncConfig(max_book_age_seconds=Decimal("5"), max_venue_skew_ms=500),
+    )
+    res_miss = ReplayEngine(
+        replay_config=cfg_miss,
+        paper_config=PaperTradingConfig(enabled=True, starting_balance=Decimal("10000"), max_order_book_age_seconds=10),
+        risk_engine=RiskEngine(_policy()),
+        dataset_root=ds_root,
+        replay_root=replay_root,
+        initial_balances=avail,
+        portfolio_id="miss-venue-p",
+        fee_schedule=fees,
+    ).run(run_id="miss_venue_r1", candidate_generator=_make_gen(strategy, avail, _constraints()))
+    assert res_miss.executions_persisted == 0
+    assert any("BOOK_UNAVAILABLE:kraken:BTC/USDT:UNINITIALIZED" in r for r in res_miss.rejection_reasons)
+    l_miss, h_miss = PersistenceService(DatabaseConnection(res_miss.db_path)).load_portfolio_snapshot("miss-venue-p")
+    assert not h_miss
+    assert l_miss.reconcile().is_reconciled is True
+    assert l_miss.snapshot().total_equity["USDT"] == Decimal("10000")
+
+    # 2. Both books individually fresh (age <= 5s) but skew 2000ms > 500ms limit.
+    events_skew = [
+        _snap("binance", "BTC/USDT", t0, "59990", "60000", capture_seq=1),
+        _snap("kraken", "BTC/USDT", t0 + timedelta(seconds=2), "61200", "61210", capture_seq=2),
+    ]
+    sha_skew = _write_ds(ds_root, "ds_skew_stress", events_skew)
+    cfg_skew = cfg_miss.model_copy(update={"dataset_id": "ds_skew_stress", "dataset_manifest_sha256": sha_skew})
+    res_skew = ReplayEngine(
+        replay_config=cfg_skew,
+        paper_config=PaperTradingConfig(enabled=True, starting_balance=Decimal("10000"), max_order_book_age_seconds=10),
+        risk_engine=RiskEngine(_policy()),
+        dataset_root=ds_root,
+        replay_root=replay_root,
+        initial_balances=avail,
+        portfolio_id="skew-stress-p",
+        fee_schedule=fees,
+    ).run(run_id="skew_stress_r1", candidate_generator=_make_gen(strategy, avail, _constraints()))
+    assert res_skew.executions_persisted == 0
+    assert any("VENUE_SKEW_EXCEEDED" in r for r in res_skew.rejection_reasons)
+    l_skew, h_skew = PersistenceService(DatabaseConnection(res_skew.db_path)).load_portfolio_snapshot("skew-stress-p")
+    assert not h_skew
+    assert l_skew.reconcile().is_reconciled is True
+
+
+def test_price_spike_and_recovery_recalculates_cleanly_and_reconciles(tmp_path: Path) -> None:
+    ds_root = tmp_path / "historical"
+    replay_root = tmp_path / "replays"
+    t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=1)
+    t2 = t0 + timedelta(seconds=2)
+
+    # Normal -> extreme spike on kraken (wide profitable spread) -> recovery back to tight spread.
+    events = [
+        _snap("binance", "BTC/USDT", t0, "59990", "60000", capture_seq=1),
+        _snap("kraken", "BTC/USDT", t0, "59995", "60005", capture_seq=2),
+        _snap("binance", "BTC/USDT", t1, "59990", "60000", capture_seq=3),
+        _snap("kraken", "BTC/USDT", t1, "61500", "61510", capture_seq=4),
+        _snap("binance", "BTC/USDT", t2, "60000", "60010", capture_seq=5),
+        _snap("kraken", "BTC/USDT", t2, "60002", "60012", capture_seq=6),
+    ]
+    manifest_sha = _write_ds(ds_root, "ds_spike_rec", events)
+    avail = {
+        "binance": {"USDT": Decimal("5000"), "BTC": Decimal("0")},
+        "kraken": {"USDT": Decimal("5000"), "BTC": Decimal("0.5")},
+    }
+    fees = _fees()
+    strategy = CrossExchangeArbitrageEngine(fees, min_profit_percent=Decimal("0.30"))
+    cfg = ReplayConfig(
+        dataset_id="ds_spike_rec",
+        dataset_manifest_sha256=manifest_sha,
+        scope="cross_exchange",
+        exchanges=("binance", "kraken"),
+        symbols=("BTC/USDT",),
+        sync=SyncConfig(max_book_age_seconds=Decimal("5"), max_venue_skew_ms=1000),
+        limits=ReplayLimits(max_reorder_buffer_events=20, max_reorder_window_ms=0),
+    )
+    res = ReplayEngine(
+        replay_config=cfg,
+        paper_config=PaperTradingConfig(enabled=True, starting_balance=Decimal("10000"), max_order_book_age_seconds=10),
+        risk_engine=RiskEngine(_policy()),
+        dataset_root=ds_root,
+        replay_root=replay_root,
+        initial_balances=avail,
+        portfolio_id="spike-rec-p",
+        fee_schedule=fees,
+        fixed_fee_rate=Decimal("0.001"),
+    ).run(run_id="spike_rec_r1", candidate_generator=_make_gen(strategy, avail, _constraints()))
+
+    assert res.events_processed == 6
+    assert res.executions_persisted >= 1
+    assert res.executions_rejected >= 1
+    ledger, history = PersistenceService(DatabaseConnection(res.db_path)).load_portfolio_snapshot("spike-rec-p")
+    assert len(history) == res.executions_persisted
+    assert ledger.reconcile().is_reconciled is True

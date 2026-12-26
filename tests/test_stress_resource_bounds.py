@@ -180,6 +180,7 @@ def test_long_running_replay_keeps_buffer_and_diagnostics_bounded(tmp_path: Path
     assert len(res.rejection_reasons) == 10
     assert res.rejection_reasons_truncated is True
     assert res.executions_rejected > 10
+    # Verifies replay-phase allocation only (synthetic dataset is built before tracemalloc.start()).
     assert peak_bytes > 0
 
 
@@ -190,9 +191,9 @@ def test_benchmark_harness_deterministic_and_reports_metrics() -> None:
     assert m1["events_processed"] == 400
     assert m1["peak_scheduler_buffer"] <= 32
     assert m1["throughput_events_per_sec"] > 0
-    assert m1["peak_tracemalloc_bytes"] > 0
+    assert m1["replay_phase_peak_tracemalloc_bytes"] > 0
     assert m1["peak_rss_kb"] > 0
-    assert "limitations" in m1 and m1["limitations"]
+    assert "replay-phase" in m1["limitations"]
     verify_determinism(
         m1["financial_output_digest"],
         m2["financial_output_digest"],
