@@ -119,6 +119,12 @@ def classify_windows_ace(
                 f"MALFORMED_ACE: object allow ACE type 0x{ace_type:02x} has truncated size "
                 f"{ace_size} (need >= 12)."
             )
+        supported_flags = _ACE_OBJECT_TYPE_PRESENT | _ACE_INHERITED_OBJECT_TYPE_PRESENT
+        if object_flags & ~supported_flags:
+            raise ValueError(
+                f"UNSUPPORTED_ACE_FLAGS: object allow ACE type 0x{ace_type:02x} has "
+                f"unsupported flags 0x{object_flags:x}; failing closed."
+            )
         sid_offset = 12
         if object_flags & _ACE_OBJECT_TYPE_PRESENT:
             sid_offset += _GUID_SIZE

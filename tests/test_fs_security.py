@@ -94,6 +94,18 @@ def test_classify_windows_ace_rejects_unsupported_types(bad_ace_type: int) -> No
         classify_windows_ace(bad_ace_type, 32)
 
 
+@pytest.mark.parametrize(
+    "ace_type",
+    [ACCESS_ALLOWED_OBJECT_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE],
+)
+@pytest.mark.parametrize("bad_flags", [0x04, 0x08, 0x07])
+def test_classify_windows_ace_rejects_unsupported_object_flags(
+    ace_type: int, bad_flags: int
+) -> None:
+    with pytest.raises(ValueError, match="UNSUPPORTED_ACE_FLAGS"):
+        classify_windows_ace(ace_type, 64, object_flags=bad_flags)
+
+
 def test_classify_windows_ace_rejects_malformed_truncated_sizes() -> None:
     with pytest.raises(ValueError, match="MALFORMED_ACE"):
         classify_windows_ace(ACCESS_ALLOWED_ACE_TYPE, 3)
@@ -191,6 +203,31 @@ def test_windows_verify_dacl_parses_object_callback_and_rejects_unsupported(
     deny_body = struct.pack("<I", 0x10000000) + _EVERYONE_SID_BYTES
     deny_ace = struct.pack("<BBH", ACCESS_DENIED_ACE_TYPE, 0, 4 + len(deny_body)) + deny_body
     _run_with_aces([deny_ace])
+
+    # 6. Trusted SIDs (current user, SYSTEM S-1-5-18, Administrators S-1-5-32-544) with
+    #    write/full-control allow ACEs -> ACCEPT via windows_inspect_path_security path.
+    def _encode_sid_bytes(sid_str: str) -> bytes:
+        parts = sid_str.split("-")
+        assert parts[0] == "S"
+        revision = int(parts[1])
+        authority = int(parts[2])
+        sub_auths = [int(p) for p in parts[3:]]
+        return struct.pack(
+            f"<BB6s{len(sub_auths)}I",
+            revision,
+            len(sub_auths),
+            authority.to_bytes(6, byteorder="big"),
+            *sub_auths,
+        )
+
+    trusted_aces = []
+    for trusted_sid in (current_sid, "S-1-5-18", "S-1-5-32-544"):
+        sid_bytes = _encode_sid_bytes(trusted_sid)
+        body = struct.pack("<I", 0x1F01FF) + sid_bytes  # FILE_ALL_ACCESS
+        trusted_aces.append(
+            struct.pack("<BBH", ACCESS_ALLOWED_ACE_TYPE, 0, 4 + len(body)) + body
+        )
+    _run_with_aces(trusted_aces)
 
 
 # ---------------------------------------------------------------------------
