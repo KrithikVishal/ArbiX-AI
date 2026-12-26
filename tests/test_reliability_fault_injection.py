@@ -627,17 +627,20 @@ def test_price_spike_and_recovery_recalculates_cleanly_and_reconciles(tmp_path: 
     ds_root = tmp_path / "historical"
     replay_root = tmp_path / "replays"
     t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
-    t1 = t0 + timedelta(seconds=1)
-    t2 = t0 + timedelta(seconds=2)
+    t1 = t0 + timedelta(seconds=10)
+    t2 = t0 + timedelta(seconds=20)
 
-    # Normal -> extreme spike on kraken (wide profitable spread) -> recovery back to tight spread.
+    # Three distinct phases (normal -> spike -> recovery) separated past max_book_age_seconds:
+    # - t0 (normal): tight spread, no arbitrage.
+    # - t1 (spike): kraken bid jumps to 61500 vs binance ask 60000 -> exactly 1 execution at t1.
+    # - t2 (recovery): kraken updates back to tight 60002 first, then binance to 60010 -> 0 executions.
     events = [
         _snap("binance", "BTC/USDT", t0, "59990", "60000", capture_seq=1),
         _snap("kraken", "BTC/USDT", t0, "59995", "60005", capture_seq=2),
         _snap("binance", "BTC/USDT", t1, "59990", "60000", capture_seq=3),
         _snap("kraken", "BTC/USDT", t1, "61500", "61510", capture_seq=4),
-        _snap("binance", "BTC/USDT", t2, "60000", "60010", capture_seq=5),
-        _snap("kraken", "BTC/USDT", t2, "60002", "60012", capture_seq=6),
+        _snap("kraken", "BTC/USDT", t2, "60002", "60012", capture_seq=5),
+        _snap("binance", "BTC/USDT", t2, "60000", "60010", capture_seq=6),
     ]
     manifest_sha = _write_ds(ds_root, "ds_spike_rec", events)
     avail = {
@@ -668,8 +671,19 @@ def test_price_spike_and_recovery_recalculates_cleanly_and_reconciles(tmp_path: 
     ).run(run_id="spike_rec_r1", candidate_generator=_make_gen(strategy, avail, _constraints()))
 
     assert res.events_processed == 6
-    assert res.executions_persisted >= 1
-    assert res.executions_rejected >= 1
+    assert res.executions_attempted == 6
+    assert res.executions_persisted == 1
+    assert res.executions_rejected == 5
+
     ledger, history = PersistenceService(DatabaseConnection(res.db_path)).load_portfolio_snapshot("spike-rec-p")
-    assert len(history) == res.executions_persisted
+    assert len(history) == 1
+
+    # Explicitly verify phase attribution by persisted execution timestamps.
+    normal_execs = [ex for ex in history if ex.started_at == t0]
+    spike_execs = [ex for ex in history if ex.started_at == t1]
+    recovery_execs = [ex for ex in history if ex.started_at == t2]
+    assert len(normal_execs) == 0
+    assert len(spike_execs) == 1
+    assert len(recovery_execs) == 0
+    assert spike_execs[0].completed_at == t1
     assert ledger.reconcile().is_reconciled is True
