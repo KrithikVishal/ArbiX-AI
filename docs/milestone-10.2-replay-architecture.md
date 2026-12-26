@@ -233,14 +233,16 @@ When multiple pending intents mature at the same `clock_now`:
 4. **Iterate the complete ordered candidate set:** Immediately before each candidate executes, repeat steps 1–7 from scratch:
    - Retrieve fresh, currently eligible synchronized books (reflecting any consumed depth from earlier executions on the same snapshot generation).
    - Recalculate the opportunity using the existing strategy API (`evaluate_cycle()` / `evaluate_direction()`) and `now=clock_now`.
-   - Construct a fresh `RiskContext` from the **current** persisted portfolio balances, open exposure, and daily P&L.
+   - Construct a fresh `RiskContext` from the **latest committed** persisted portfolio balances, open exposure, and daily P&L.
    - Call `evaluate_opportunity(recalculated_opportunity, risk_engine, current_risk_context, now=clock_now)`.
    - Reject the candidate unless the newly returned `EvaluatedOpportunity.risk_assessment` is approved.
    - Construct `PaperExecutionRequest` using the fresh `EvaluatedOpportunity` (never a bare `RiskAssessment` and never an aggregate `PortfolioRiskResult`).
    - Execute and persist via `PersistentPaperTradingSession.execute_approved(..., executed_at=clock_now)`.
-5. **Commit-before-next gate:** Only after persistence (`COMMIT`) succeeds may the next candidate be evaluated, using the updated portfolio balances, open exposure, and daily P&L.
-6. **Fail-closed on execution failure:** If an execution fails (persistence error, validation failure, reconciliation error, or unexpected exception), **abort the remaining batch immediately** (or require a fresh full cycle under explicit fault policy — never continue using approvals derived from the previous portfolio state).
-7. **Aggregate result prohibition:** Never pass an aggregate `PortfolioRiskResult` to `PaperTradingEngine.build_orders()` (`app/trading/engine.py:242`).
+5. **Progression rules between candidates:**
+   - *Fresh risk rejection (before execution):* If a candidate fails its fresh execution-time risk assessment before execution, record the rejection and **continue to the next candidate**. No persistence commit is required because no execution or portfolio mutation occurred. The next candidate is evaluated against the latest committed portfolio state (the unchanged state after a risk rejection).
+   - *Successful execution (commit-before-next gate):* If a candidate passes fresh risk evaluation and executes successfully, the persistence transaction (`COMMIT`) **must** succeed before evaluating the next candidate. The next candidate must use the updated persisted balances, exposure, and daily P&L.
+   - *Fail-closed on execution failure:* If execution, persistence, validation, or reconciliation fails (or raises an unexpected exception), **abort the remaining batch immediately**. Do not continue using potentially inconsistent state or approvals derived from a previous portfolio state.
+6. **Aggregate result prohibition:** Never pass an aggregate `PortfolioRiskResult` to `PaperTradingEngine.build_orders()` (`app/trading/engine.py:242`).
 
 > **Important contract note:** `PersistentPaperTradingSession.execute_approved()` delegates directly to `PersistenceService.execute_and_persist()` (`app/database/persistence_service.py:256`). It does **not** independently recalculate strategy profitability or provide a substitute for the execution-time risk gate in steps 2–5.
 
