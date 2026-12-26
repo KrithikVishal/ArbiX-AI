@@ -677,3 +677,70 @@ def test_persisted_unrealized_pnl_remains_unavailable_without_freshness_metadata
     assert any("freshness" in note.lower() for note in rep.data_limitations)
     assert db_path.read_bytes() == before
 
+
+def test_open_position_requires_positive_cost_basis(tmp_path: Path) -> None:
+    # 1. Positive quantity with zero cost_basis -> rejected
+    db_zero, _ = _setup_db(tmp_path / "open_zero")
+    _insert_position(
+        db_zero,
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        quantity="1",
+        average_entry_price="0",
+        cost_basis="0",
+    )
+    with pytest.raises(AnalyticsDataError, match="INVALID_POSITION"):
+        AnalyticsService(db_zero).get_portfolio_profitability_report("pf-pnl")
+
+    # 2. Positive quantity with negative cost_basis -> rejected
+    db_neg, _ = _setup_db(tmp_path / "open_neg")
+    _insert_position(
+        db_neg,
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        quantity="1",
+        average_entry_price="-100",
+        cost_basis="-100",
+    )
+    with pytest.raises(AnalyticsDataError, match="INVALID_POSITION"):
+        AnalyticsService(db_neg).get_portfolio_profitability_report("pf-pnl")
+
+    # 3. Positive quantity with positive consistent cost_basis & avg -> accepted
+    db_ok, _ = _setup_db(tmp_path / "open_ok")
+    _insert_position(
+        db_ok,
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        quantity="2",
+        average_entry_price="30000",
+        cost_basis="60000",
+    )
+    rep_ok = AnalyticsService(db_ok).get_portfolio_profitability_report("pf-pnl")
+    assert rep_ok.tracked_inventory_position_count == 1
+    assert rep_ok.positions[0].cost_basis == Decimal("60000")
+
+    # 4. Fully closed position with zero qty, zero cost_basis, zero avg -> accepted
+    db_closed, _ = _setup_db(tmp_path / "closed")
+    _insert_position(
+        db_closed,
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        quantity="0",
+        average_entry_price="0",
+        cost_basis="0",
+        gross_quantity_acquired="2",
+        realized_pnl="500",
+    )
+    rep_closed = AnalyticsService(db_closed).get_portfolio_profitability_report("pf-pnl")
+    assert rep_closed.tracked_inventory_position_count == 0
+    assert dict(rep_closed.realized_pnl_by_currency) == {"USDT": Decimal("500")}
+
+

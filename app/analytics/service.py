@@ -640,6 +640,11 @@ class AnalyticsService:
                     f"{pos.exchange_id}:{pos.symbol}, got {pos.realized_pnl}."
                 )
             if pos.quantity > Decimal("0"):
+                if pos.cost_basis <= Decimal("0"):
+                    raise AnalyticsDataError(
+                        f"INVALID_POSITION: open position must have positive cost_basis "
+                        f"for {pos.exchange_id}:{pos.symbol}, got {pos.cost_basis}."
+                    )
                 expected_avg = pos.cost_basis / pos.quantity
                 if pos.average_entry_price != expected_avg:
                     raise AnalyticsDataError(
