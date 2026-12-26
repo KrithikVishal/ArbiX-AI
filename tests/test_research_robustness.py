@@ -152,3 +152,60 @@ def test_walk_forward_insufficient_sample_preserves_exact_values() -> None:
     assert rob.mean_degradation_pp.status == "insufficient_sample"
     assert rob.mean_degradation_pp.value == Decimal("2")
     assert report.payload.data_availability_matrix["robustness_summary"] == "insufficient_sample"
+
+
+def test_source_validation_insufficiency_and_limitations_are_preserved_and_hashed() -> None:
+    from app.analytics import OperationalProvenance
+
+    svc = ResearchAnalyticsService()
+    windows = (
+        _eval(index=0, train_span=(0, 3600), test_span=(3600, 7200), is_ret="3", oos_ret="1", oos_trades=12),
+        _eval(index=1, train_span=(3600, 7200), test_span=(7200, 10800), is_ret="2", oos_ret="1", oos_trades=12),
+        _eval(index=2, train_span=(7200, 10800), test_span=(10800, 14400), is_ret="4", oos_ret="2", oos_trades=12),
+    )
+    vr_insuff = ValidationReport(
+        mode="rolling",
+        windows=windows,
+        aggregate_oos_net_pnl=Decimal("400"),
+        aggregate_oos_trades=36,
+        test_period_isolated=True,
+        sufficient_sample=False,
+        limitations=("SHORT_CALENDAR_SPAN",),
+    )
+    vr_suff = vr_insuff.model_copy(update={"sufficient_sample": True, "limitations": ()})
+    vr_diff_lim = vr_insuff.model_copy(update={"limitations": ("REGIME_CONCENTRATION",)})
+
+    r_insuff_1 = svc.build_report(
+        validation_report=vr_insuff,
+        min_sample_trades=30,
+        provenance=OperationalProvenance(generated_at_utc=_ts(100), source_db_path="/host-a/db"),
+    )
+    r_insuff_2 = svc.build_report(
+        validation_report=vr_insuff,
+        min_sample_trades=30,
+        provenance=OperationalProvenance(generated_at_utc=_ts(9999), source_db_path="/host-b/db"),
+    )
+    r_suff = svc.build_report(validation_report=vr_suff, min_sample_trades=30)
+    r_diff_lim = svc.build_report(validation_report=vr_diff_lim, min_sample_trades=30)
+
+    rob = r_insuff_1.payload.robustness_summary
+    assert rob is not None
+    # Source insufficiency MUST NOT be upgraded despite 3 windows and 36 >= 30 trades
+    assert rob.sufficient_sample is False
+    assert rob.mean_degradation_pp.status == "insufficient_sample"
+    assert rob.mean_degradation_pp.value == Decimal("5") / Decimal("3")
+    assert rob.mean_degradation_pp.warning == "SOURCE_VALIDATION_INSUFFICIENT_SAMPLE"
+    assert "SOURCE_VALIDATION_INSUFFICIENT_SAMPLE" in rob.warnings
+    assert "SHORT_CALENDAR_SPAN" in rob.warnings
+    assert "SHORT_CALENDAR_SPAN" in r_insuff_1.warnings
+    assert r_insuff_1.payload.data_availability_matrix["robustness_summary"] == "insufficient_sample"
+
+    # Canonical validation_input_summary captures source sufficiency and limitations
+    vis = r_insuff_1.payload.validation_input_summary
+    assert vis["source_sufficient_sample"] is False
+    assert vis["source_limitations"] == ("SHORT_CALENDAR_SPAN",)
+
+    # Digest determinism & sensitivity
+    assert r_insuff_1.report_sha256 == r_insuff_2.report_sha256
+    assert r_insuff_1.report_sha256 != r_suff.report_sha256
+    assert r_insuff_1.report_sha256 != r_diff_lim.report_sha256

@@ -246,10 +246,36 @@ class ResearchAnalyticsService:
             backtest_result=backtest_result,
         )
 
-        if sampling_basis != "regular_time_series" and annualization_factor is not None:
+        # Validate sampling assumptions unconditionally, independent of available equity data.
+        if sampling_basis not in ("per_completed_trade", "regular_time_series", "irregular_event_series"):
             raise AnalyticsDataError(
-                f"INVALID_SAMPLING_ASSUMPTIONS: annualization_factor is forbidden for basis='{sampling_basis}'."
+                f"INVALID_SAMPLING_ASSUMPTIONS: unsupported sampling_basis={sampling_basis!r}."
             )
+        if period_seconds is not None and (
+            isinstance(period_seconds, bool) or not isinstance(period_seconds, int) or period_seconds < 1
+        ):
+            raise AnalyticsDataError(
+                "INVALID_SAMPLING_ASSUMPTIONS: period_seconds must be an integer >= 1 when provided."
+            )
+        try:
+            validated_rf = to_exact_decimal(risk_free_rate_per_period, "risk_free_rate_per_period")
+            validated_mar = to_exact_decimal(mar_per_period, "mar_per_period")
+            validated_ann = (
+                to_exact_decimal(annualization_factor, "annualization_factor")
+                if annualization_factor is not None
+                else None
+            )
+            SamplingAssumptions(
+                basis=sampling_basis,
+                period_seconds=period_seconds,
+                annualization_factor=validated_ann,
+                risk_free_rate_per_period=validated_rf,
+                mar_per_period=validated_mar,
+                observation_count=0,
+                missing_interval_count=0,
+            )
+        except ValueError as exc:
+            raise AnalyticsDataError(f"INVALID_SAMPLING_ASSUMPTIONS: {exc}") from exc
 
         warnings: list[str] = []
         availability: dict[str, MetricStatus] = {}
@@ -784,9 +810,46 @@ class ResearchAnalyticsService:
         except ValueError as exc:
             raise AnalyticsDataError(f"INCOMPATIBLE_RESEARCH_INPUTS: {exc}") from exc
 
+        extra_warnings: list[str] = list(validation_report.limitations)
+        if not validation_report.sufficient_sample:
+            extra_warnings.append("SOURCE_VALIDATION_INSUFFICIENT_SAMPLE")
+
+        merged_warnings = tuple(sorted(set(robustness.warnings) | set(extra_warnings)))
+        if not validation_report.sufficient_sample and robustness.sufficient_sample:
+            def _downgrade(metric: AnnotatedMetric) -> AnnotatedMetric:
+                if metric.status == "available":
+                    return metric.model_copy(
+                        update={
+                            "status": "insufficient_sample",
+                            "warning": (
+                                f"{metric.warning}; SOURCE_VALIDATION_INSUFFICIENT_SAMPLE"
+                                if metric.warning
+                                else "SOURCE_VALIDATION_INSUFFICIENT_SAMPLE"
+                            ),
+                        }
+                    )
+                return metric
+
+            robustness = robustness.model_copy(
+                update={
+                    "sufficient_sample": False,
+                    "mean_oos_return_percent": _downgrade(robustness.mean_oos_return_percent),
+                    "median_oos_return_percent": _downgrade(robustness.median_oos_return_percent),
+                    "mean_degradation_pp": _downgrade(robustness.mean_degradation_pp),
+                    "median_degradation_pp": _downgrade(robustness.median_degradation_pp),
+                    "iqr_degradation_pp": _downgrade(robustness.iqr_degradation_pp),
+                    "pct_profitable_oos_windows": _downgrade(robustness.pct_profitable_oos_windows),
+                    "warnings": merged_warnings,
+                }
+            )
+        elif merged_warnings != robustness.warnings:
+            robustness = robustness.model_copy(update={"warnings": merged_warnings})
+
         validation_summary: dict[str, object] = {
             "mode": validation_report.mode,
             "test_period_isolated": validation_report.test_period_isolated,
+            "source_sufficient_sample": validation_report.sufficient_sample,
+            "source_limitations": tuple(validation_report.limitations),
             "window_count": len(validation_report.windows),
             "windows": tuple(summary_windows),
         }

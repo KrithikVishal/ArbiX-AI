@@ -352,3 +352,47 @@ def test_source_objects_are_not_mutated() -> None:
     )
     assert balances == before_balances
     assert expected == before_expected
+
+
+def test_sampling_assumptions_validated_even_with_empty_or_single_point_equity_curve() -> None:
+    svc = ResearchAnalyticsService()
+    empty_bt = _make_backtest_result(equity_curve=())
+    single_bt = _make_backtest_result(
+        equity_curve=(
+            EquityPoint(
+                timestamp_utc=_ts(0),
+                equity=Decimal("10000"),
+                drawdown=Decimal("0"),
+                drawdown_percent=Decimal("0"),
+                realized_pnl=Decimal("0"),
+            ),
+        )
+    )
+    pf = _make_profitability_report({"USDT": Decimal("0")})
+
+    invalid_kwargs: list[dict[str, object]] = [
+        {"sampling_basis": "unknown_basis"},
+        {"sampling_basis": "regular_time_series"},  # missing period_seconds
+        {"sampling_basis": "regular_time_series", "period_seconds": 0},
+        {"sampling_basis": "regular_time_series", "period_seconds": True},
+        {"sampling_basis": "irregular_event_series", "annualization_factor": Decimal("365")},
+        {"sampling_basis": "per_completed_trade", "annualization_factor": Decimal("252")},
+        {"sampling_basis": "regular_time_series", "period_seconds": 60, "annualization_factor": Decimal("0")},
+        {"sampling_basis": "regular_time_series", "period_seconds": 60, "annualization_factor": Decimal("-1")},
+        {"risk_free_rate_per_period": 0.001},
+        {"risk_free_rate_per_period": Decimal("NaN")},
+        {"mar_per_period": 0.0},
+        {"mar_per_period": Decimal("Infinity")},
+        {"min_ratio_observations": 1},
+        {"min_ratio_observations": True},
+    ]
+
+    for bt in (empty_bt, single_bt):
+        for bad in invalid_kwargs:
+            with pytest.raises(AnalyticsDataError):
+                svc.build_report(backtest_result=bt, **bad)  # type: ignore[arg-type]
+
+    # Also rejected when no backtest_result / equity curve is provided at all
+    for bad in invalid_kwargs:
+        with pytest.raises(AnalyticsDataError):
+            svc.build_report(profitability_report=pf, quote_currency="USDT", **bad)  # type: ignore[arg-type]
