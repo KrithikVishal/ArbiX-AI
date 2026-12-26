@@ -40,6 +40,7 @@ from app.analytics.models import (
 from app.analytics.repository import AnalyticsRepository
 from app.data.models import _normalize_utc_timestamp
 from app.database.connection import DatabaseConnection
+from app.trading.exceptions import ExecutionValidationError
 from app.trading.fees import parse_spot_symbol
 
 
@@ -638,36 +639,76 @@ class AnalyticsService:
                     f"INVALID_POSITION: realized_pnl must be finite for "
                     f"{pos.exchange_id}:{pos.symbol}, got {pos.realized_pnl}."
                 )
+            if pos.quantity > Decimal("0"):
+                expected_avg = pos.cost_basis / pos.quantity
+                if pos.average_entry_price != expected_avg:
+                    raise AnalyticsDataError(
+                        f"INVALID_POSITION: average_entry_price ({pos.average_entry_price}) "
+                        f"does not equal cost_basis / quantity ({expected_avg}) "
+                        f"for {pos.exchange_id}:{pos.symbol}."
+                    )
+            else:
+                if pos.cost_basis != Decimal("0"):
+                    raise AnalyticsDataError(
+                        f"INVALID_POSITION: zero-quantity position must have zero cost_basis "
+                        f"for {pos.exchange_id}:{pos.symbol}, got {pos.cost_basis}."
+                    )
+                if pos.average_entry_price != Decimal("0"):
+                    raise AnalyticsDataError(
+                        f"INVALID_POSITION: zero-quantity position must have zero average_entry_price "
+                        f"for {pos.exchange_id}:{pos.symbol}, got {pos.average_entry_price}."
+                    )
 
         # Filter fills by UTC filled_at when reporting period is supplied.
         fills: list[dict[str, object]] = []
         for f in all_fills:
+            fill_id = str(f["fill_id"])
             filled_at: datetime = f["filled_at"]  # type: ignore[assignment]
+            ex_id = str(f["exchange_id"]).strip().lower()
+            sym = str(f["symbol"]).strip().upper()
             side = str(f["side"]).strip().lower()
             fee_amt: Decimal = f["fee_amount"]  # type: ignore[assignment]
             fee_ccy = str(f["fee_currency"]).strip().upper()
             f_qty: Decimal = f["filled_quantity"]  # type: ignore[assignment]
             f_price: Decimal = f["fill_price"]  # type: ignore[assignment]
 
+            if not ex_id:
+                raise AnalyticsDataError(
+                    f"INVALID_FILL: empty exchange_id on fill '{fill_id}'."
+                )
+            try:
+                base, quote = parse_spot_symbol(sym)
+            except ExecutionValidationError as exc:
+                raise AnalyticsDataError(
+                    f"INVALID_FILL: malformed spot symbol '{sym}' on fill '{fill_id}': {exc}"
+                ) from exc
             if side not in {"buy", "sell"}:
                 raise AnalyticsDataError(
-                    f"INVALID_FILL: unsupported side '{side}' on fill '{f['fill_id']}'."
+                    f"INVALID_FILL: unsupported side '{side}' on fill '{fill_id}'."
                 )
             if not fee_ccy:
                 raise AnalyticsDataError(
-                    f"INVALID_FILL: empty fee_currency on fill '{f['fill_id']}'."
+                    f"INVALID_FILL: empty fee_currency on fill '{fill_id}'."
+                )
+            if side == "buy" and fee_ccy != base:
+                raise AnalyticsDataError(
+                    f"INVALID_FILL: buy fill '{fill_id}' fee_currency must be base '{base}', got '{fee_ccy}'."
+                )
+            if side == "sell" and fee_ccy != quote:
+                raise AnalyticsDataError(
+                    f"INVALID_FILL: sell fill '{fill_id}' fee_currency must be quote '{quote}', got '{fee_ccy}'."
                 )
             if not fee_amt.is_finite() or fee_amt < Decimal("0"):
                 raise AnalyticsDataError(
-                    f"INVALID_FILL: fee_amount must be finite non-negative on fill '{f['fill_id']}', got {fee_amt}."
+                    f"INVALID_FILL: fee_amount must be finite non-negative on fill '{fill_id}', got {fee_amt}."
                 )
             if not f_qty.is_finite() or f_qty <= Decimal("0"):
                 raise AnalyticsDataError(
-                    f"INVALID_FILL: filled_quantity must be finite positive on fill '{f['fill_id']}', got {f_qty}."
+                    f"INVALID_FILL: filled_quantity must be finite positive on fill '{fill_id}', got {f_qty}."
                 )
-            if not f_price.is_finite() or f_price < Decimal("0"):
+            if not f_price.is_finite() or f_price <= Decimal("0"):
                 raise AnalyticsDataError(
-                    f"INVALID_FILL: fill_price must be finite non-negative on fill '{f['fill_id']}', got {f_price}."
+                    f"INVALID_FILL: fill_price must be finite positive on fill '{fill_id}', got {f_price}."
                 )
 
             if (period_start is None or filled_at >= period_start) and (
@@ -691,7 +732,6 @@ class AnalyticsService:
         pos_zero = 0
         tracked_count = 0
         untracked_only_count = 0
-        any_unrealized = False
 
         for pos in positions:
             ex = pos.exchange_id.strip().lower()
@@ -712,9 +752,6 @@ class AnalyticsService:
                 pos_negative += 1
             else:
                 pos_zero += 1
-
-            if pos.unrealized_pnl is not None:
-                any_unrealized = True
 
             total_realized[quote] = total_realized.get(quote, Decimal("0")) + pos.realized_pnl
             ex_realized.setdefault(ex, {})[quote] = (
@@ -740,8 +777,8 @@ class AnalyticsService:
                     average_entry_price=pos.average_entry_price,
                     cost_basis=pos.cost_basis,
                     realized_pnl=pos.realized_pnl,
-                    unrealized_pnl=pos.unrealized_pnl,
-                    unrealized_pnl_available=pos.unrealized_pnl is not None,
+                    unrealized_pnl=None,
+                    unrealized_pnl_available=False,
                     total_buy_fees_base=pos.total_buy_fees_base,
                     total_buy_fees_quote_equivalent=pos.total_buy_fees_quote_equivalent,
                     untracked_sold_quantity=pos.untracked_sold_quantity,
@@ -850,10 +887,9 @@ class AnalyticsService:
         )
 
         unrealized_note = (
-            "Persisted unrealized_pnl values are present on at least one position; "
-            "reliability depends on freshness of the valuation snapshot captured during settlement."
-            if any_unrealized
-            else "Unrealized P&L is unavailable because no reliable current market valuation snapshot is persisted."
+            "Unrealized P&L is unavailable because Schema v1 does not persist "
+            "valuation timestamp or freshness metadata; any stored unrealized_pnl "
+            "column value cannot be verified as current and is not exposed."
         )
 
         accounting_conventions = (
@@ -893,7 +929,7 @@ class AnalyticsService:
             by_exchange=by_exchange,
             by_symbol=by_symbol,
             by_side_fees=by_side_fees,
-            unrealized_pnl_available=any_unrealized,
+            unrealized_pnl_available=False,
             unrealized_pnl_note=unrealized_note,
             accounting_conventions=accounting_conventions,
             data_limitations=tuple(data_limitations),

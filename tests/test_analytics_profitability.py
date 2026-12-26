@@ -234,7 +234,7 @@ def test_multi_exchange_multi_currency_fees_and_no_double_counting(tmp_path: Pat
         base_currency="BTC",
         quote_currency="USDT",
         quantity="0.499",
-        average_entry_price="60060.06",
+        average_entry_price=str(Decimal("29970") / Decimal("0.499")),
         cost_basis="29970",
         gross_quantity_acquired="1.0",
         total_buy_fees_base="0.001",
@@ -516,3 +516,164 @@ def test_invalid_persisted_financial_data_raises_analytics_error(tmp_path: Path)
     )
     with pytest.raises(AnalyticsDataError, match="INVALID_FILL"):
         AnalyticsService(db).get_portfolio_profitability_report("pf-pnl")
+
+
+# ---------------------------------------------------------------------------
+# Milestone 7.2.1 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_position_accounting_consistency_invariants(tmp_path: Path) -> None:
+    # 1. Positive quantity with inconsistent average_entry_price -> rejected
+    db1, _ = _setup_db(tmp_path / "p1")
+    _insert_position(
+        db1,
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        quantity="2",
+        average_entry_price="60001",
+        cost_basis="120000",
+    )
+    with pytest.raises(AnalyticsDataError, match="INVALID_POSITION"):
+        AnalyticsService(db1).get_portfolio_profitability_report("pf-pnl")
+
+    # 2. Positive quantity with consistent cost_basis and average_entry_price -> accepted
+    db2, _ = _setup_db(tmp_path / "p2")
+    _insert_position(
+        db2,
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        quantity="2",
+        average_entry_price="60000",
+        cost_basis="120000",
+    )
+    rep2 = AnalyticsService(db2).get_portfolio_profitability_report("pf-pnl")
+    assert rep2.tracked_inventory_position_count == 1
+    assert rep2.positions[0].average_entry_price == Decimal("60000")
+
+    # 3. Zero quantity with non-zero cost_basis -> rejected
+    db3, _ = _setup_db(tmp_path / "p3")
+    _insert_position(
+        db3,
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        quantity="0",
+        average_entry_price="0",
+        cost_basis="100",
+    )
+    with pytest.raises(AnalyticsDataError, match="INVALID_POSITION"):
+        AnalyticsService(db3).get_portfolio_profitability_report("pf-pnl")
+
+    # 4. Zero quantity with non-zero average_entry_price -> rejected
+    db4, _ = _setup_db(tmp_path / "p4")
+    _insert_position(
+        db4,
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        quantity="0",
+        average_entry_price="60000",
+        cost_basis="0",
+    )
+    with pytest.raises(AnalyticsDataError, match="INVALID_POSITION"):
+        AnalyticsService(db4).get_portfolio_profitability_report("pf-pnl")
+
+    # 5. Fully closed position with zero cost_basis and zero average_entry_price -> accepted
+    db5, _ = _setup_db(tmp_path / "p5")
+    _insert_position(
+        db5,
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        quantity="0",
+        average_entry_price="0",
+        cost_basis="0",
+        gross_quantity_acquired="1",
+        realized_pnl="250",
+    )
+    rep5 = AnalyticsService(db5).get_portfolio_profitability_report("pf-pnl")
+    assert rep5.positive_pnl_position_count == 1
+    assert rep5.tracked_inventory_position_count == 0
+    assert dict(rep5.realized_pnl_by_currency) == {"USDT": Decimal("250")}
+
+
+@pytest.mark.parametrize(
+    ("name", "exchange_id", "symbol", "side", "qty", "price", "fee_amount", "fee_currency"),
+    [
+        ("zero_qty", "binance", "BTC/USDT", "buy", "0", "60000", "0", "BTC"),
+        ("neg_qty", "binance", "BTC/USDT", "buy", "-1", "60000", "0", "BTC"),
+        ("zero_price", "binance", "BTC/USDT", "buy", "1", "0", "0", "BTC"),
+        ("neg_price", "binance", "BTC/USDT", "buy", "1", "-60000", "0", "BTC"),
+        ("neg_fee", "binance", "BTC/USDT", "buy", "1", "60000", "-0.01", "BTC"),
+        ("empty_fee_ccy", "binance", "BTC/USDT", "buy", "1", "60000", "0", ""),
+        ("empty_exchange", "", "BTC/USDT", "buy", "1", "60000", "0", "BTC"),
+        ("malformed_symbol", "binance", "BTCUSDT", "buy", "1", "60000", "0", "BTC"),
+        ("invalid_side", "binance", "BTC/USDT", "short", "1", "60000", "0", "BTC"),
+        ("buy_wrong_fee_ccy", "binance", "BTC/USDT", "buy", "1", "60000", "0.1", "USDT"),
+        ("sell_wrong_fee_ccy", "binance", "BTC/USDT", "sell", "1", "60000", "0.001", "BTC"),
+    ],
+)
+def test_strict_fill_validation_rejects_invalid_rows(
+    tmp_path: Path,
+    name: str,
+    exchange_id: str,
+    symbol: str,
+    side: str,
+    qty: str,
+    price: str,
+    fee_amount: str,
+    fee_currency: str,
+) -> None:
+    db, _ = _setup_db(tmp_path / name)
+    _insert_execution(db, execution_id=f"e-{name}")
+    _insert_order_and_fill(
+        db,
+        execution_id=f"e-{name}",
+        order_id=f"o-{name}",
+        fill_id=f"f-{name}",
+        exchange_id=exchange_id,
+        symbol=symbol,
+        side=side,
+        qty=qty,
+        price=price,
+        fee_amount=fee_amount,
+        fee_currency=fee_currency,
+    )
+    with pytest.raises(AnalyticsDataError, match="INVALID_FILL"):
+        AnalyticsService(db).get_portfolio_profitability_report("pf-pnl")
+
+
+def test_persisted_unrealized_pnl_remains_unavailable_without_freshness_metadata(
+    tmp_path: Path,
+) -> None:
+    db, db_path = _setup_db(tmp_path)
+    _insert_position(
+        db,
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        base_currency="BTC",
+        quote_currency="USDT",
+        quantity="1",
+        average_entry_price="60000",
+        cost_basis="60000",
+        realized_pnl="0",
+        unrealized_pnl="1234.56",
+    )
+    before = db_path.read_bytes()
+    rep = AnalyticsService(db).get_portfolio_profitability_report("pf-pnl")
+
+    assert rep.unrealized_pnl_available is False
+    assert rep.positions[0].unrealized_pnl is None
+    assert rep.positions[0].unrealized_pnl_available is False
+    assert "freshness" in rep.unrealized_pnl_note.lower()
+    assert any("freshness" in note.lower() for note in rep.data_limitations)
+    assert db_path.read_bytes() == before
+
