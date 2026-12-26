@@ -17,6 +17,10 @@ class AnalystConfigError(AnalystError):
     """Raised when analyst configuration or database attachment is invalid."""
 
 
+class AnalystOutputError(AnalystError):
+    """Raised when writing an analyst report output file is unsafe or fails."""
+
+
 class AnalystDataError(AnalystError):
     """Raised when analytical data required for an analyst report is invalid."""
 
