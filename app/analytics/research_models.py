@@ -135,7 +135,7 @@ def _freeze_canonical_value(value: object) -> object:
             raise TypeError(
                 f"Embedded BaseModel '{type(value).__name__}' in canonical payload must be frozen."
             )
-        return value
+        return _freeze_canonical_value(value.model_dump(mode="python"))
     if isinstance(value, Mapping):
         frozen_items: dict[object, object] = {}
         for k, v in value.items():

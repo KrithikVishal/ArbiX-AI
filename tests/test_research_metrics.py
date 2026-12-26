@@ -902,3 +902,96 @@ def test_walk_forward_strict_input_validation() -> None:
     for bad in bad_cases:
         with pytest.raises(ValueError):
             compute_walk_forward_robustness(mode="rolling", windows=[bad])
+
+
+def test_embedded_frozen_pydantic_model_cannot_retain_mutable_state() -> None:
+    import json
+    from types import MappingProxyType
+    from pydantic import BaseModel, ConfigDict
+
+    class FrozenWithMutables(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        meta: dict[str, object]
+        items: list[Decimal]
+
+    class UnfrozenModel(BaseModel):
+        label: str
+
+    class FrozenWithFloat(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        ratio: float
+
+    base = _sample_payload()
+    embedded = FrozenWithMutables(
+        meta={"venue": "binance", "tags": ["spot"]},
+        items=[Decimal("1.25"), Decimal("2.50")],
+    )
+    metric_model = _metric_ok("42.5", "USDT", "embedded_metric")
+
+    payload = CanonicalResearchPayload(
+        replay_spec_id=base.replay_spec_id,
+        dataset_manifest_sha256=base.dataset_manifest_sha256,
+        financial_output_digest=base.financial_output_digest,
+        backtest_input_summary={
+            "embedded": embedded,
+            "metric": metric_model,
+            "scalar_none": None,
+            "scalar_str": "ok",
+            "scalar_bytes": b"\x01\x02",
+            "scalar_int": 7,
+            "scalar_bool": True,
+            "scalar_dec": Decimal("3.14"),
+            "scalar_ts": _ts(10),
+        },
+        performance_summary=base.performance_summary,
+        execution_summary=base.execution_summary,
+        exposure_and_capital_summary=base.exposure_and_capital_summary,
+    )
+    report = ResearchReport.build(
+        payload=payload,
+        provenance=OperationalProvenance(generated_at_utc=_ts(0)),
+    )
+    digest_before = report.report_sha256
+
+    # Mutate nested containers on the caller's original frozen model
+    embedded.meta["venue"] = "kraken"
+    embedded.meta["tags"].append("mutated")  # type: ignore[union-attr]
+    embedded.items.append(Decimal("999"))
+
+    # Payload and report digest remain completely unchanged
+    assert payload.canonical_sha256() == digest_before
+    stored = payload.backtest_input_summary["embedded"]
+    assert isinstance(stored, MappingProxyType)
+    assert isinstance(stored["meta"], MappingProxyType)
+    assert stored["meta"]["venue"] == "binance"
+    assert stored["meta"]["tags"] == ("spot",)
+    assert stored["items"] == (Decimal("1.25"), Decimal("2.50"))
+
+    # Mutation through the stored representation is impossible
+    with pytest.raises(TypeError):
+        stored["meta"]["venue"] = "coinbase"  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        stored["items"].append(Decimal("0"))  # type: ignore[attr-defined]
+
+    # JSON serialization stays deterministic and matches exact decimals
+    parsed = json.loads(payload.model_dump_json())
+    assert parsed["backtest_input_summary"]["embedded"]["meta"]["venue"] == "binance"
+    assert parsed["backtest_input_summary"]["embedded"]["items"] == ["1.25", "2.5"]
+    assert parsed["backtest_input_summary"]["metric"]["value"] == "42.5"
+
+    # Unfrozen model and frozen model containing binary float are rejected
+    with pytest.raises((TypeError, ValidationError)):
+        CanonicalResearchPayload(
+            backtest_input_summary={"bad": UnfrozenModel(label="x")},
+            performance_summary=base.performance_summary,
+            execution_summary=base.execution_summary,
+            exposure_and_capital_summary=base.exposure_and_capital_summary,
+        )
+
+    with pytest.raises((TypeError, ValidationError)):
+        CanonicalResearchPayload(
+            backtest_input_summary={"bad": FrozenWithFloat(ratio=0.5)},
+            performance_summary=base.performance_summary,
+            execution_summary=base.execution_summary,
+            exposure_and_capital_summary=base.exposure_and_capital_summary,
+        )
