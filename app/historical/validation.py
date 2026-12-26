@@ -443,42 +443,114 @@ def validate_and_order_events(
             "(orderbook_l2_snapshot); discrete snapshots do not represent contiguous updates."
         )
     elif fidelity_tier == "orderbook_l2_incremental":
+        # Assumed generic sequence semantics (not universal across all exchanges
+        # without venue-specific adapters):
+        #   - Each delta covers an inclusive update interval [first_update_id, final_update_id].
+        #   - If prev_final_update_id is provided, it must equal the previous final_update_id.
+        #   - Contiguous continuation requires first_update_id == previous final_update_id + 1.
+        #   - Any mismatch, gap, overlap, repeated range, or non-monotonic interval marks
+        #     the reconstruction stream INVALID_RECONSTRUCTION_STATE (no synthetic repair).
         notes.append(
             "INVALID_RECONSTRUCTION_STATE: incremental L2 delta stream has no baseline "
             "snapshot attached; deltas alone cannot reconstruct a valid order book."
         )
-        last_delta_by_pair: dict[tuple[str, str], tuple[int, datetime]] = {}
+        notes.append(
+            "Incremental L2 sequence check assumes generic inclusive contiguous intervals "
+            "(first_update_id == prev_final_update_id + 1); exchange-specific rules may differ."
+        )
+        last_delta_by_pair: dict[tuple[str, str], tuple[int, int, datetime]] = {}
+        invalid_pairs: set[tuple[str, str]] = set()
         for ev, _ in ordered:
             assert isinstance(ev, IncrementalOrderBookDeltaEvent)
             pair_key = (ev.exchange, ev.symbol)
             eff_ts = event_effective_timestamp(ev, availability_mode)
             prev_info = last_delta_by_pair.get(pair_key)
             if prev_info is not None:
-                prev_final_id, prev_ts = prev_info
-                if ev.prev_final_update_id is not None:
-                    if ev.prev_final_update_id != prev_final_id:
-                        sequence_gaps.append(
-                            SequenceGapRecord(
-                                exchange=ev.exchange,
-                                symbol=ev.symbol,
-                                expected_sequence_id=prev_final_id,
-                                actual_sequence_id=ev.prev_final_update_id,
-                                previous_timestamp_utc=prev_ts,
-                                current_timestamp_utc=eff_ts,
-                            )
-                        )
-                elif ev.first_update_id > prev_final_id + 1:
+                prev_first_id, prev_final_id, prev_ts = prev_info
+                expected_next = prev_final_id + 1
+                if ev.prev_final_update_id is not None and ev.prev_final_update_id != prev_final_id:
+                    invalid_pairs.add(pair_key)
                     sequence_gaps.append(
                         SequenceGapRecord(
                             exchange=ev.exchange,
                             symbol=ev.symbol,
-                            expected_sequence_id=prev_final_id + 1,
+                            expected_sequence_id=prev_final_id,
+                            actual_sequence_id=ev.prev_final_update_id,
+                            previous_timestamp_utc=prev_ts,
+                            current_timestamp_utc=eff_ts,
+                        )
+                    )
+                    notes.append(
+                        f"INVALID_RECONSTRUCTION_STATE: {ev.exchange} {ev.symbol} predecessor "
+                        f"mismatch (expected prev_final_update_id={prev_final_id}, got {ev.prev_final_update_id})."
+                    )
+                if ev.first_update_id > expected_next:
+                    invalid_pairs.add(pair_key)
+                    sequence_gaps.append(
+                        SequenceGapRecord(
+                            exchange=ev.exchange,
+                            symbol=ev.symbol,
+                            expected_sequence_id=expected_next,
                             actual_sequence_id=ev.first_update_id,
                             previous_timestamp_utc=prev_ts,
                             current_timestamp_utc=eff_ts,
                         )
                     )
-            last_delta_by_pair[pair_key] = (ev.final_update_id, eff_ts)
+                    notes.append(
+                        f"INVALID_RECONSTRUCTION_STATE: {ev.exchange} {ev.symbol} missing update "
+                        f"interval (expected first_update_id={expected_next}, got {ev.first_update_id})."
+                    )
+                elif ev.first_update_id == prev_first_id and ev.final_update_id == prev_final_id:
+                    invalid_pairs.add(pair_key)
+                    sequence_gaps.append(
+                        SequenceGapRecord(
+                            exchange=ev.exchange,
+                            symbol=ev.symbol,
+                            expected_sequence_id=expected_next,
+                            actual_sequence_id=ev.first_update_id,
+                            previous_timestamp_utc=prev_ts,
+                            current_timestamp_utc=eff_ts,
+                        )
+                    )
+                    notes.append(
+                        f"INVALID_RECONSTRUCTION_STATE: {ev.exchange} {ev.symbol} repeated "
+                        f"update interval [{ev.first_update_id}, {ev.final_update_id}]."
+                    )
+                elif ev.final_update_id < prev_final_id or ev.first_update_id < prev_first_id:
+                    invalid_pairs.add(pair_key)
+                    sequence_gaps.append(
+                        SequenceGapRecord(
+                            exchange=ev.exchange,
+                            symbol=ev.symbol,
+                            expected_sequence_id=expected_next,
+                            actual_sequence_id=ev.first_update_id,
+                            previous_timestamp_utc=prev_ts,
+                            current_timestamp_utc=eff_ts,
+                        )
+                    )
+                    notes.append(
+                        f"INVALID_RECONSTRUCTION_STATE: {ev.exchange} {ev.symbol} non-monotonic "
+                        f"update interval [{ev.first_update_id}, {ev.final_update_id}] after "
+                        f"[{prev_first_id}, {prev_final_id}]."
+                    )
+                elif ev.first_update_id <= prev_final_id:
+                    invalid_pairs.add(pair_key)
+                    sequence_gaps.append(
+                        SequenceGapRecord(
+                            exchange=ev.exchange,
+                            symbol=ev.symbol,
+                            expected_sequence_id=expected_next,
+                            actual_sequence_id=ev.first_update_id,
+                            previous_timestamp_utc=prev_ts,
+                            current_timestamp_utc=eff_ts,
+                        )
+                    )
+                    notes.append(
+                        f"INVALID_RECONSTRUCTION_STATE: {ev.exchange} {ev.symbol} overlapping "
+                        f"update interval [{ev.first_update_id}, {ev.final_update_id}] with "
+                        f"[{prev_first_id}, {prev_final_id}]."
+                    )
+            last_delta_by_pair[pair_key] = (ev.first_update_id, ev.final_update_id, eff_ts)
     elif fidelity_tier == "trade_replay":
         last_seq_by_pair: dict[tuple[str, str], tuple[int, datetime]] = {}
         for ev, _ in ordered:

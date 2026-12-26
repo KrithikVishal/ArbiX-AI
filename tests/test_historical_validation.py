@@ -171,9 +171,11 @@ def test_incremental_l2_gap_and_missing_baseline_note() -> None:
         availability_mode="exchange_time",
     )
     assert len(ordered) == 2
-    assert len(report.sequence_gaps) == 1
+    assert len(report.sequence_gaps) == 2
     assert report.sequence_gaps[0].expected_sequence_id == 12
     assert report.sequence_gaps[0].actual_sequence_id == 14
+    assert report.sequence_gaps[1].expected_sequence_id == 13
+    assert report.sequence_gaps[1].actual_sequence_id == 15
     assert any("INVALID_RECONSTRUCTION_STATE" in n for n in report.notes)
 
 
@@ -243,3 +245,103 @@ def test_non_monotonic_capture_sequence_and_active_symbol_limit() -> None:
             fidelity_tier="orderbook_l2_snapshot",
             max_active_symbols=1,
         )
+
+
+def _delta(
+    ts: str,
+    first_id: int,
+    final_id: int,
+    prev_final_id: int | None = None,
+) -> dict[str, object]:
+    d: dict[str, object] = {
+        "event_type": "orderbook_delta",
+        "exchange": "binance",
+        "symbol": "BTC/USDT",
+        "exchange_timestamp_utc": ts,
+        "first_update_id": first_id,
+        "final_update_id": final_id,
+    }
+    if prev_final_id is not None:
+        d["prev_final_update_id"] = prev_final_id
+    return d
+
+
+def test_incremental_l2_continuity_matrix() -> None:
+    # 1. Valid contiguous update intervals -> zero gaps, still notes missing baseline.
+    _, rep_ok = validate_and_order_events(
+        [
+            _delta("2026-09-01T12:00:00+00:00", 10, 12, 9),
+            _delta("2026-09-01T12:00:01+00:00", 13, 15, 12),
+        ],
+        dataset_id="d-inc-ok",
+        fidelity_tier="orderbook_l2_incremental",
+        availability_mode="exchange_time",
+    )
+    assert len(rep_ok.sequence_gaps) == 0
+    assert any("no baseline snapshot attached" in n for n in rep_ok.notes)
+
+    # 2. Missing interval despite MATCHING prev_final_update_id -> MUST flag gap!
+    _, rep_gap = validate_and_order_events(
+        [
+            _delta("2026-09-01T12:00:00+00:00", 10, 12, 9),
+            _delta("2026-09-01T12:00:01+00:00", 14, 16, 12),
+        ],
+        dataset_id="d-inc-gap",
+        fidelity_tier="orderbook_l2_incremental",
+        availability_mode="exchange_time",
+    )
+    assert len(rep_gap.sequence_gaps) == 1
+    assert rep_gap.sequence_gaps[0].expected_sequence_id == 13
+    assert rep_gap.sequence_gaps[0].actual_sequence_id == 14
+    assert any("missing update interval" in n for n in rep_gap.notes)
+
+    # 3. Incorrect predecessor ID -> flagged.
+    _, rep_pred = validate_and_order_events(
+        [
+            _delta("2026-09-01T12:00:00+00:00", 10, 12, 9),
+            _delta("2026-09-01T12:00:01+00:00", 13, 15, 99),
+        ],
+        dataset_id="d-inc-pred",
+        fidelity_tier="orderbook_l2_incremental",
+        availability_mode="exchange_time",
+    )
+    assert len(rep_pred.sequence_gaps) == 1
+    assert any("predecessor mismatch" in n for n in rep_pred.notes)
+
+    # 4. Overlapping interval -> flagged.
+    _, rep_ov = validate_and_order_events(
+        [
+            _delta("2026-09-01T12:00:00+00:00", 10, 12, 9),
+            _delta("2026-09-01T12:00:01+00:00", 12, 14, 12),
+        ],
+        dataset_id="d-inc-ov",
+        fidelity_tier="orderbook_l2_incremental",
+        availability_mode="exchange_time",
+    )
+    assert len(rep_ov.sequence_gaps) == 1
+    assert any("overlapping update interval" in n for n in rep_ov.notes)
+
+    # 5. Repeated update range -> rejected as duplicate in strict mode.
+    with pytest.raises(DatasetIntegrityError, match="DUPLICATE_EVENT"):
+        validate_and_order_events(
+            [
+                _delta("2026-09-01T12:00:00+00:00", 10, 12, 9),
+                _delta("2026-09-01T12:00:00+00:00", 10, 12, 9),
+            ],
+            dataset_id="d-inc-rep",
+            fidelity_tier="orderbook_l2_incremental",
+            availability_mode="exchange_time",
+        )
+
+    # 6. Non-monotonic interval -> flagged.
+    _, rep_nm = validate_and_order_events(
+        [
+            _delta("2026-09-01T12:00:00+00:00", 10, 12, 9),
+            _delta("2026-09-01T12:00:01+00:00", 8, 11, 12),
+        ],
+        dataset_id="d-inc-nm",
+        fidelity_tier="orderbook_l2_incremental",
+        availability_mode="exchange_time",
+    )
+    assert len(rep_nm.sequence_gaps) == 1
+    assert any("non-monotonic update interval" in n for n in rep_nm.notes)

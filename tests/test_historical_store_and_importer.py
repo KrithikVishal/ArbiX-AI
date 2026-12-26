@@ -203,3 +203,99 @@ def test_adversarial_manifest_paths_sibling_prefix_and_symlink_escapes(tmp_path:
             fidelity_tier="orderbook_l2_snapshot",
             max_json_file_bytes=64,
         )
+
+
+def test_symbol_encoding_is_collision_free_and_deterministic(tmp_path: Path) -> None:
+    recs = [
+        {
+            "event_type": "orderbook_snapshot",
+            "exchange": "binance",
+            "symbol": "A/B_C",
+            "ingestion_timestamp_utc": "2026-09-01T12:00:00+00:00",
+            "bids": [{"price": "10", "quantity": "1"}],
+            "asks": [{"price": "11", "quantity": "1"}],
+        },
+        {
+            "event_type": "orderbook_snapshot",
+            "exchange": "binance",
+            "symbol": "A_B/C",
+            "ingestion_timestamp_utc": "2026-09-01T12:00:01+00:00",
+            "bids": [{"price": "20", "quantity": "1"}],
+            "asks": [{"price": "21", "quantity": "1"}],
+        },
+    ]
+    src = _write_jsonl(tmp_path / "collide.jsonl", recs)
+    man_a, _ = import_dataset(
+        [src],
+        output_root=tmp_path / "s1",
+        dataset_id="ds-col",
+        fidelity_tier="orderbook_l2_snapshot",
+    )
+    man_b, _ = import_dataset(
+        [src],
+        output_root=tmp_path / "s2",
+        dataset_id="ds-col",
+        fidelity_tier="orderbook_l2_snapshot",
+    )
+    paths_a = [p.relative_path for p in man_a.partitions]
+    paths_b = [p.relative_path for p in man_b.partitions]
+    assert len(paths_a) == 2
+    assert len(set(paths_a)) == 2
+    assert paths_a == paths_b
+    assert man_a.manifest_sha256 == man_b.manifest_sha256
+    assert any("A_2f_B_5f_C" in p for p in paths_a)
+    assert any("A_5f_B_2f_C" in p for p in paths_a)
+
+    streamed = list(HistoricalDatasetStore(tmp_path / "s1").stream_events("ds-col"))
+    assert {e.symbol for e in streamed} == {"A/B_C", "A_B/C"}
+
+
+@pytest.mark.parametrize(
+    "bad_exchange",
+    ["../evil", "bin/ance", "bin\\ance", "bad exchange", "a..b", ".hidden"],
+)
+def test_exchange_path_manipulation_rejected(tmp_path: Path, bad_exchange: str) -> None:
+    from app.historical.store import _validate_exchange_component
+
+    with pytest.raises(DatasetIntegrityError, match="INVALID_EXCHANGE_ID"):
+        _validate_exchange_component(bad_exchange)
+
+
+def test_duplicate_partition_destination_fails_before_mkdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.historical.store as store_mod
+
+    src = _write_jsonl(tmp_path / "dup_part.jsonl", _sample_records())
+    monkeypatch.setattr(store_mod, "_safe_symbol_dirname", lambda _sym: "SAME_DIR")
+
+    recs = [
+        {
+            "event_type": "orderbook_snapshot",
+            "exchange": "binance",
+            "symbol": "BTC/USDT",
+            "ingestion_timestamp_utc": "2026-09-01T12:00:00+00:00",
+            "bids": [{"price": "10", "quantity": "1"}],
+            "asks": [{"price": "11", "quantity": "1"}],
+        },
+        {
+            "event_type": "orderbook_snapshot",
+            "exchange": "binance",
+            "symbol": "ETH/USDT",
+            "ingestion_timestamp_utc": "2026-09-01T12:00:01+00:00",
+            "bids": [{"price": "20", "quantity": "1"}],
+            "asks": [{"price": "21", "quantity": "1"}],
+        },
+    ]
+    src2 = _write_jsonl(tmp_path / "dup_part2.jsonl", recs)
+    out_root = tmp_path / "out_col"
+    with pytest.raises(DatasetIntegrityError, match="PARTITION_PATH_COLLISION"):
+        import_dataset(
+            [src2],
+            output_root=out_root,
+            dataset_id="ds-dup-dest",
+            fidelity_tier="orderbook_l2_snapshot",
+        )
+    assert not (out_root / "ds-dup-dest").exists()
+    _ = src

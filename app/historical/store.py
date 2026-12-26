@@ -185,8 +185,38 @@ def _write_metadata_index(dataset_dir: Path, manifest: DatasetManifest) -> None:
         conn.close()
 
 
+import re as _re
+
+_EXCHANGE_COMPONENT_RE = _re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_UNSAFE_COMPONENT_CHAR_RE = _re.compile(r"[^A-Za-z0-9.-]")
+
+
+def _validate_exchange_component(exchange: str) -> str:
+    """Validate exchange identifier as a safe single path component."""
+    if not isinstance(exchange, str) or not _EXCHANGE_COMPONENT_RE.match(exchange):
+        raise DatasetIntegrityError(
+            f"INVALID_EXCHANGE_ID: exchange {exchange!r} is not a safe path component."
+        )
+    if ".." in exchange:
+        raise DatasetIntegrityError(
+            f"INVALID_EXCHANGE_ID: exchange {exchange!r} cannot contain '..'."
+        )
+    return exchange
+
+
 def _safe_symbol_dirname(symbol: str) -> str:
-    return symbol.replace("/", "_").replace("\\", "_")
+    """Injectively encode a trading symbol into a deterministic safe path component.
+
+    Characters in ``[A-Za-z0-9.-]`` pass through verbatim; every other character
+    (including ``/``, ``\\``, and ``_`` itself) is encoded as ``_<hex>_``.
+    Thus ``A/B_C`` -> ``A_2f_B_5f_C`` and ``A_B/C`` -> ``A_5f_B_2f_C`` (collision-free).
+    """
+    encoded = _UNSAFE_COMPONENT_CHAR_RE.sub(lambda m: f"_{ord(m.group(0)):x}_", symbol)
+    if not encoded or ".." in encoded:
+        raise DatasetIntegrityError(
+            f"INVALID_SYMBOL_COMPONENT: symbol {symbol!r} cannot produce a safe path component."
+        )
+    return encoded
 
 
 class HistoricalDatasetStore:
@@ -247,6 +277,38 @@ class HistoricalDatasetStore:
                 "EMPTY_DATASET: cannot write a historical dataset with zero accepted events."
             )
 
+        grouped: dict[tuple[str, str, str], list[HistoricalEvent]] = defaultdict(list)
+        exchanges_set: set[str] = set()
+        symbols_set: set[str] = set()
+        sessions_set: set[str] = set()
+        all_ts: list[datetime] = []
+
+        for ev, _ in ordered_events:
+            _validate_exchange_component(ev.exchange)
+            eff_ts = event_effective_timestamp(ev, availability_mode)
+            part_date = eff_ts.strftime("%Y-%m-%d")
+            grouped[(ev.exchange, ev.symbol, part_date)].append(ev)
+            exchanges_set.add(ev.exchange)
+            symbols_set.add(ev.symbol)
+            if ev.collector_session_id is not None:
+                sessions_set.add(ev.collector_session_id)
+            all_ts.append(eff_ts)
+
+        # Pre-compute and verify collision-free partition paths BEFORE creating directories or writing.
+        planned_paths: dict[tuple[str, str, str], str] = {}
+        seen_rel_paths: dict[str, tuple[str, str, str]] = {}
+        for key in sorted(grouped.keys()):
+            exchange, symbol, part_date = key
+            rel_path = f"{exchange}/{_safe_symbol_dirname(symbol)}/{part_date}.jsonl.gz"
+            if rel_path in seen_rel_paths:
+                other = seen_rel_paths[rel_path]
+                raise DatasetIntegrityError(
+                    f"PARTITION_PATH_COLLISION: distinct partition keys {other} and {key} "
+                    f"both map to '{rel_path}'."
+                )
+            seen_rel_paths[rel_path] = key
+            planned_paths[key] = rel_path
+
         target_dir = self._safe_dataset_dir(dataset_id)
         if target_dir.exists():
             raise DatasetIntegrityError(
@@ -260,27 +322,16 @@ class HistoricalDatasetStore:
                 f"DATASET_EXISTS: destination '{target_dir}' already exists."
             ) from exc
 
-        grouped: dict[tuple[str, str, str], list[HistoricalEvent]] = defaultdict(list)
-        exchanges_set: set[str] = set()
-        symbols_set: set[str] = set()
-        sessions_set: set[str] = set()
-        all_ts: list[datetime] = []
-
-        for ev, _ in ordered_events:
-            eff_ts = event_effective_timestamp(ev, availability_mode)
-            part_date = eff_ts.strftime("%Y-%m-%d")
-            grouped[(ev.exchange, ev.symbol, part_date)].append(ev)
-            exchanges_set.add(ev.exchange)
-            symbols_set.add(ev.symbol)
-            if ev.collector_session_id is not None:
-                sessions_set.add(ev.collector_session_id)
-            all_ts.append(eff_ts)
-
         partition_entries: list[PartitionManifestEntry] = []
-        for (exchange, symbol, part_date) in sorted(grouped.keys()):
-            events_in_part = grouped[(exchange, symbol, part_date)]
-            rel_path = f"{exchange}/{_safe_symbol_dirname(symbol)}/{part_date}.jsonl.gz"
+        for key in sorted(grouped.keys()):
+            exchange, symbol, part_date = key
+            events_in_part = grouped[key]
+            rel_path = planned_paths[key]
             part_file = self._safe_partition_path(target_dir, rel_path)
+            if part_file.exists():
+                raise DatasetIntegrityError(
+                    f"PARTITION_EXISTS: refusing to overwrite existing partition '{part_file}'."
+                )
             part_file.parent.mkdir(parents=True, exist_ok=True)
 
             lines: list[bytes] = []
