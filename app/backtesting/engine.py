@@ -1,14 +1,19 @@
-"""Deterministic backtesting engine with mark-to-market valuation (Milestone 10.3).
+"""Deterministic backtesting engine with venue-specific mark-to-market valuation (Milestone 10.3).
 
 Accounting guarantees:
-- Values EVERY non-zero initial asset balance (both quote and base inventory) using
-  contemporaneous historical mid-prices available at or before the simulation timestamp.
-- Never uses future prices or live exchange data for valuation (zero look-ahead).
-- Values cash balances and open inventory at every equity-curve observation so adverse
-  inventory repricing produces accurate mark-to-market drawdown even without realized trades.
-- Converts fees in non-quote currencies using contemporaneous historical prices (or
-  ``fill.fill_price`` when the fee currency matches the fill's base asset), and raises an
-  explicit ``ValueError("UNSUPPORTED_FEE_CURRENCY: ...")`` if no conversion price exists.
+- Venue-specific mark-to-market prices keyed by ``(exchange, symbol)`` storing
+  ``(mid_price, observation_ts)``. Never overwrites one venue's price with another's.
+- Initial valuation uses ONLY historical observations at or before ``start_utc``.
+- Raises ``MISSING_VALUATION_PRICE`` if a non-quote balance lacks a price on its own
+  venue, and ``STALE_VALUATION_PRICE`` if that venue's price exceeds ``max_book_age_seconds``.
+- Fee conversion provenance is captured at execution time per committed fill (NO
+  unbounded ``observed_prices_by_ts`` dictionary retention):
+  - Quote currency: conversion price ``1`` (``source="quote_currency"``).
+  - Traded pair's base currency: exact ``fill.fill_price`` (``source="fill_execution_price"``).
+  - Other fee currency: contemporaneous price on THAT SAME exchange
+    (``source="venue_mark_price"``), never another venue as fallback.
+  - Missing/stale conversion prices fail explicitly with ``UNSUPPORTED_FEE_CURRENCY`` /
+    ``STALE_FEE_CONVERSION_PRICE``.
 - Preserves exact identities:
   - ``net_pnl == final_equity - initial_equity``
   - ``gross_pnl == net_pnl + total_fees``
@@ -22,6 +27,9 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
 
 from app.backtesting.metrics import compute_backtest_metrics
 from app.backtesting.models import BacktestConfig, BacktestResult, EquityPoint
@@ -38,10 +46,32 @@ from app.replay.source import HistoricalDatasetSource, ScheduledEnvelope
 from app.risk.engine import RiskEngine
 from app.risk.fees import FeeSchedule
 from app.strategies.cross_exchange import CrossExchangeArbitrageEngine
+from app.trading.models import PaperFill
 from app.trading.portfolio import PortfolioState
 
+VenueMarkPrices = dict[tuple[str, str], tuple[Decimal, datetime]]
 
-def _mid_price_from_snapshot(book: OrderBookSnapshot | HistoricalOrderBookSnapshotEvent) -> Decimal | None:
+
+class FeeConversionRecord(BaseModel):
+    """Auditable execution-time fee conversion provenance record."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    execution_id: str
+    fill_id: str
+    exchange_id: str
+    fee_currency: str
+    fee_amount: Decimal
+    conversion_pair: str | None = None
+    conversion_price: Decimal
+    fee_in_quote: Decimal
+    source: Literal["quote_currency", "fill_execution_price", "venue_mark_price"]
+    timestamp_utc: datetime
+
+
+def _mid_price_from_snapshot(
+    book: OrderBookSnapshot | HistoricalOrderBookSnapshotEvent,
+) -> Decimal | None:
     if not book.bids or not book.asks:
         return None
     best_bid = max(lvl.price for lvl in book.bids)
@@ -49,45 +79,152 @@ def _mid_price_from_snapshot(book: OrderBookSnapshot | HistoricalOrderBookSnapsh
     return (best_bid + best_ask) / Decimal("2")
 
 
-def _value_total_equity_in_quote(
-    balances_by_currency: Mapping[str, Decimal],
-    mark_prices: Mapping[str, Decimal],
+def _lookup_venue_price(
+    mark_prices: VenueMarkPrices,
+    *,
+    exchange: str,
+    symbol: str,
+    at_ts: datetime,
+    max_age_seconds: Decimal,
+    context: str,
+    missing_code: str,
+    stale_code: str,
+) -> Decimal:
+    key = (exchange.lower(), symbol.upper())
+    entry = mark_prices.get(key)
+    if entry is None:
+        raise ValueError(
+            f"{missing_code}: {context} — no historical price for {key[1]} on '{key[0]}' "
+            f"at {at_ts.isoformat()}."
+        )
+    price, price_ts = entry
+    if price_ts > at_ts:
+        raise ValueError(
+            f"LOOK_AHEAD_PRICE: {context} — price timestamp {price_ts.isoformat()} "
+            f"is after {at_ts.isoformat()}."
+        )
+    age_s = Decimal(str((at_ts - price_ts).total_seconds()))
+    if age_s > max_age_seconds:
+        raise ValueError(
+            f"{stale_code}: {context} — price for {key[1]} on '{key[0]}' at "
+            f"{price_ts.isoformat()} is {age_s}s old (limit {max_age_seconds}s)."
+        )
+    return price
+
+
+def _value_balances_by_exchange(
+    exchange_balances: Mapping[tuple[str, str], Decimal],
+    mark_prices: VenueMarkPrices,
     quote_ccy: str,
     *,
     at_ts: datetime,
+    max_age_seconds: Decimal,
 ) -> Decimal:
+    """Value every ``(exchange, currency)`` balance strictly on its own venue."""
     total = Decimal("0")
-    for raw_ccy, qty in balances_by_currency.items():
-        ccy = raw_ccy.upper()
+    for (ex, raw_ccy), qty in exchange_balances.items():
         if qty == Decimal("0"):
             continue
+        ccy = raw_ccy.upper()
         if ccy == quote_ccy:
             total += qty
             continue
         pair = f"{ccy}/{quote_ccy}"
-        price = mark_prices.get(pair)
-        if price is None:
-            raise ValueError(
-                f"MISSING_VALUATION_PRICE: cannot value balance {qty} {ccy} in {quote_ccy} "
-                f"at {at_ts.isoformat()} without a contemporaneous historical price for {pair}."
-            )
+        price = _lookup_venue_price(
+            mark_prices,
+            exchange=ex,
+            symbol=pair,
+            at_ts=at_ts,
+            max_age_seconds=max_age_seconds,
+            context=f"balance {qty} {ccy} on '{ex}'",
+            missing_code="MISSING_VALUATION_PRICE",
+            stale_code="STALE_VALUATION_PRICE",
+        )
         total += qty * price
     return total
 
 
-def _balances_map_from_state(state: PortfolioState) -> dict[str, Decimal]:
-    return dict(state.total_equity)
-
-
-def _balances_map_from_initial(
+def _balances_from_initial(
     initial_balances: Mapping[str, Mapping[str, Decimal]],
-) -> dict[str, Decimal]:
-    totals: dict[str, Decimal] = {}
-    for bal_map in initial_balances.values():
+) -> dict[tuple[str, str], Decimal]:
+    out: dict[tuple[str, str], Decimal] = {}
+    for ex, bal_map in initial_balances.items():
+        norm_ex = ex.lower()
         for raw_ccy, qty in bal_map.items():
             ccy = raw_ccy.upper()
-            totals[ccy] = totals.get(ccy, Decimal("0")) + Decimal(str(qty))
-    return totals
+            out[(norm_ex, ccy)] = out.get((norm_ex, ccy), Decimal("0")) + Decimal(str(qty))
+    return out
+
+
+def _balances_from_state(state: PortfolioState) -> dict[tuple[str, str], Decimal]:
+    return {
+        (bal.exchange_id.lower(), bal.currency.upper()): bal.total
+        for bal in state.balances.values()
+    }
+
+
+def _convert_fill_fee(
+    fill: PaperFill,
+    *,
+    execution_id: str,
+    quote_ccy: str,
+    mark_prices: VenueMarkPrices,
+    at_ts: datetime,
+    max_age_seconds: Decimal,
+) -> FeeConversionRecord | None:
+    if fill.fee_amount == Decimal("0"):
+        return None
+    fee_ccy = fill.fee_currency.upper()
+    ex = fill.exchange_id.lower()
+    if fee_ccy == quote_ccy:
+        return FeeConversionRecord(
+            execution_id=execution_id,
+            fill_id=fill.fill_id,
+            exchange_id=ex,
+            fee_currency=fee_ccy,
+            fee_amount=fill.fee_amount,
+            conversion_pair=None,
+            conversion_price=Decimal("1"),
+            fee_in_quote=fill.fee_amount,
+            source="quote_currency",
+            timestamp_utc=at_ts,
+        )
+    pair = f"{fee_ccy}/{quote_ccy}"
+    if fill.symbol.upper() == pair:
+        return FeeConversionRecord(
+            execution_id=execution_id,
+            fill_id=fill.fill_id,
+            exchange_id=ex,
+            fee_currency=fee_ccy,
+            fee_amount=fill.fee_amount,
+            conversion_pair=pair,
+            conversion_price=fill.fill_price,
+            fee_in_quote=fill.fee_amount * fill.fill_price,
+            source="fill_execution_price",
+            timestamp_utc=at_ts,
+        )
+    conv_price = _lookup_venue_price(
+        mark_prices,
+        exchange=ex,
+        symbol=pair,
+        at_ts=at_ts,
+        max_age_seconds=max_age_seconds,
+        context=f"fee {fill.fee_amount} {fee_ccy} on '{ex}' (fill {fill.fill_id})",
+        missing_code="UNSUPPORTED_FEE_CURRENCY",
+        stale_code="STALE_FEE_CONVERSION_PRICE",
+    )
+    return FeeConversionRecord(
+        execution_id=execution_id,
+        fill_id=fill.fill_id,
+        exchange_id=ex,
+        fee_currency=fee_ccy,
+        fee_amount=fill.fee_amount,
+        conversion_pair=pair,
+        conversion_price=conv_price,
+        fee_in_quote=fill.fee_amount * conv_price,
+        source="venue_mark_price",
+        timestamp_utc=at_ts,
+    )
 
 
 class BacktestEngine:
@@ -106,11 +243,8 @@ class BacktestEngine:
         self._fee_schedule = fee_schedule or FeeSchedule()
         self._protected_db_paths = tuple(protected_db_paths)
 
-    def _collect_initial_mark_prices(
-        self,
-        config: BacktestConfig,
-    ) -> dict[str, Decimal]:
-        """Collect contemporaneous historical prices strictly ``<= start_utc`` (no look-ahead)."""
+    def _collect_initial_mark_prices(self, config: BacktestConfig) -> VenueMarkPrices:
+        """Collect venue-specific historical prices strictly ``<= start_utc`` (no look-ahead)."""
         if config.start_utc is None:
             return {}
         source = HistoricalDatasetSource(
@@ -120,21 +254,20 @@ class BacktestEngine:
             availability_mode=config.availability_mode,
             limits=config.limits,
         )
-        prices: dict[str, Decimal] = {}
-        latest_ts_by_pair: dict[str, datetime] = {}
-        for env in source.verify_and_stream():
+        prices: VenueMarkPrices = {}
+        for env in source.verify_and_stream_merged(
+            exchanges=config.exchanges,
+            symbols=config.symbols,
+        ):
             if env.effective_ts > config.start_utc:
-                continue
-            if config.exchanges and env.event.exchange not in config.exchanges:
                 continue
             if isinstance(env.event, HistoricalOrderBookSnapshotEvent):
                 mid = _mid_price_from_snapshot(env.event)
                 if mid is not None:
-                    sym = env.event.symbol.upper()
-                    prev_ts = latest_ts_by_pair.get(sym)
-                    if prev_ts is None or env.effective_ts >= prev_ts:
-                        prices[sym] = mid
-                        latest_ts_by_pair[sym] = env.effective_ts
+                    key = (env.event.exchange.lower(), env.event.symbol.upper())
+                    prev = prices.get(key)
+                    if prev is None or env.effective_ts >= prev[1]:
+                        prices[key] = (mid, env.effective_ts)
         return prices
 
     def run(
@@ -146,17 +279,18 @@ class BacktestEngine:
     ) -> BacktestResult:
         """Execute a deterministic backtest strictly within ``[start_utc, end_utc]``."""
         quote_ccy = config.quote_currency.upper()
-        initial_totals = _balances_map_from_initial(config.initial_balances)
+        max_age = config.sync.max_book_age_seconds
+        initial_ex_balances = _balances_from_initial(config.initial_balances)
 
-        # Require contemporaneous historical valuation at start_utc for all non-quote balances.
-        mark_prices: dict[str, Decimal] = self._collect_initial_mark_prices(config)
+        mark_prices: VenueMarkPrices = self._collect_initial_mark_prices(config)
         initial_equity: Decimal | None = None
         if config.start_utc is not None:
-            initial_equity = _value_total_equity_in_quote(
-                initial_totals,
+            initial_equity = _value_balances_by_exchange(
+                initial_ex_balances,
                 mark_prices,
                 quote_ccy,
                 at_ts=config.start_utc,
+                max_age_seconds=max_age,
             )
 
         replay_config = ReplayConfig(
@@ -173,9 +307,7 @@ class BacktestEngine:
         )
         risk_engine = RiskEngine(config.risk_policy)
         validator = MarketDataValidator(
-            max_age_seconds=int(config.sync.max_book_age_seconds) + 1
-            if config.sync.max_book_age_seconds >= Decimal("1")
-            else 1
+            max_age_seconds=int(max_age) + 1 if max_age >= Decimal("1") else 1
         )
         skew_s = float(config.sync.max_venue_skew_ms or 0) / 1000.0
         strategy = CrossExchangeArbitrageEngine(
@@ -192,10 +324,10 @@ class BacktestEngine:
                     if buy_ex != sell_ex:
                         directions.append((sym, buy_ex, sell_ex))
 
-        # Contemporaneous mark-to-market curve tracking during replay (zero look-ahead).
         curve: list[EquityPoint] = []
         peak_equity: Decimal = initial_equity or Decimal("0")
-        observed_prices_by_ts: dict[datetime, dict[str, Decimal]] = {}
+        total_fees = Decimal("0")
+        recorded_exec_count = 0
 
         if initial_equity is not None and config.start_utc is not None:
             curve.append(
@@ -253,29 +385,56 @@ class BacktestEngine:
             adapter: ReplayExecutionAdapter,
             clock_now: datetime,
         ) -> None:
-            nonlocal initial_equity, peak_equity
+            nonlocal initial_equity, peak_equity, total_fees, recorded_exec_count
+            ex = env.event.exchange.lower()
+            sym = env.event.symbol.upper()
             book = market_state.get_executable_book(
-                env.event.exchange,
-                env.event.symbol,
+                ex,
+                sym,
                 now=clock_now,
-                max_age_seconds=config.sync.max_book_age_seconds,
+                max_age_seconds=max_age,
             )
             if book is not None:
                 mid = _mid_price_from_snapshot(book)
                 if mid is not None:
-                    mark_prices[env.event.symbol.upper()] = mid
-            observed_prices_by_ts[clock_now] = dict(mark_prices)
+                    # Update ONLY the (exchange, symbol) for this valid book.
+                    mark_prices[(ex, sym)] = (mid, book.timestamp)
+
+            # Capture fee conversion provenance for any newly committed executions
+            # at exact contemporaneous execution time (no unbounded price history).
+            history = adapter.execution_history
+            while recorded_exec_count < len(history):
+                new_exec = history[recorded_exec_count]
+                for fill in new_exec.fills:
+                    rec = _convert_fill_fee(
+                        fill,
+                        execution_id=new_exec.execution_id,
+                        quote_ccy=quote_ccy,
+                        mark_prices=mark_prices,
+                        at_ts=clock_now,
+                        max_age_seconds=max_age,
+                    )
+                    if rec is not None:
+                        total_fees += rec.fee_in_quote
+                recorded_exec_count += 1
 
             state = adapter.snapshot(now=clock_now)
             if initial_equity is None:
-                # Only reachable when config.start_utc is None.
-                initial_equity = _value_total_equity_in_quote(
-                    initial_totals, mark_prices, quote_ccy, at_ts=clock_now
+                initial_equity = _value_balances_by_exchange(
+                    initial_ex_balances,
+                    mark_prices,
+                    quote_ccy,
+                    at_ts=clock_now,
+                    max_age_seconds=max_age,
                 )
                 peak_equity = initial_equity
 
-            equity = _value_total_equity_in_quote(
-                _balances_map_from_state(state), mark_prices, quote_ccy, at_ts=clock_now
+            equity = _value_balances_by_exchange(
+                _balances_from_state(state),
+                mark_prices,
+                quote_ccy,
+                at_ts=clock_now,
+                max_age_seconds=max_age,
             )
             if equity > peak_equity:
                 peak_equity = equity
@@ -319,52 +478,28 @@ class BacktestEngine:
             on_event=_on_event,
         )
 
-        # Read back committed portfolio & execution history for exact fee/P&L reconciliation.
         persistence = PersistenceService(DatabaseConnection(replay_result.db_path))
         ledger, history = persistence.load_portfolio_snapshot(pid)
         final_state = ledger.snapshot(now=config.end_utc)
 
         if initial_equity is None:
-            initial_equity = _value_total_equity_in_quote(
-                initial_totals,
+            initial_equity = _value_balances_by_exchange(
+                initial_ex_balances,
                 mark_prices,
                 quote_ccy,
                 at_ts=config.start_utc or final_state.created_at,
+                max_age_seconds=max_age,
             )
-
-        # Convert ALL fill fees (quote and non-quote) using contemporaneous historical prices.
-        total_fees = Decimal("0")
-        for ex in history:
-            ex_ts = ex.completed_at or ex.started_at
-            ex_prices = observed_prices_by_ts.get(ex_ts, mark_prices)
-            for fill in ex.fills:
-                fee_ccy = fill.fee_currency.upper()
-                if fill.fee_amount == Decimal("0"):
-                    continue
-                if fee_ccy == quote_ccy:
-                    total_fees += fill.fee_amount
-                elif fill.symbol.upper() == f"{fee_ccy}/{quote_ccy}":
-                    # Exact contemporaneous execution price for base-currency fees.
-                    total_fees += fill.fee_amount * fill.fill_price
-                else:
-                    pair = f"{fee_ccy}/{quote_ccy}"
-                    conv_price = ex_prices.get(pair)
-                    if conv_price is None:
-                        raise ValueError(
-                            f"UNSUPPORTED_FEE_CURRENCY: cannot convert fee "
-                            f"{fill.fee_amount} {fee_ccy} to {quote_ccy} without a "
-                            f"contemporaneous historical price for {pair}."
-                        )
-                    total_fees += fill.fee_amount * conv_price
 
         final_equity = (
             curve[-1].equity
             if curve
-            else _value_total_equity_in_quote(
-                _balances_map_from_state(final_state),
+            else _value_balances_by_exchange(
+                _balances_from_state(final_state),
                 mark_prices,
                 quote_ccy,
                 at_ts=config.end_utc or final_state.updated_at,
+                max_age_seconds=max_age,
             )
         )
         net_pnl = final_equity - initial_equity
@@ -411,4 +546,8 @@ class BacktestEngine:
         )
 
 
-__all__ = ["BacktestEngine"]
+__all__ = [
+    "BacktestEngine",
+    "FeeConversionRecord",
+    "VenueMarkPrices",
+]

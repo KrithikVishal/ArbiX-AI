@@ -45,6 +45,7 @@ DEFAULT_MAX_REORDER_WINDOW_MS = 30_000
 DEFAULT_MAX_PENDING_INTENTS = 1_000
 DEFAULT_MAX_CHECKPOINT_BYTES = 50 * 1024 * 1024  # 50 MiB
 DEFAULT_MEMORY_TARGET_BYTES = 256 * 1024 * 1024  # 256 MiB benchmark target
+DEFAULT_MAX_OPEN_PARTITIONS = 64
 
 SUPPORTED_REPLAY_FIDELITY_TIERS: tuple[FidelityTier, ...] = (
     "orderbook_l2_snapshot",
@@ -104,7 +105,12 @@ def _validate_required_utc(value: object) -> datetime:
 
 
 class ReplayLimits(BaseModel):
-    """Explicit resource limits for deterministic historical replay."""
+    """Explicit resource limits for deterministic historical replay.
+
+    Memory complexity scales with these configured bounds (NOT a fixed constant
+    independent of limits): ``O(max_open_partitions + max_reorder_buffer_events +
+    max_active_tie_groups + max_tracked_sessions + max_active_symbols)``.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -112,6 +118,7 @@ class ReplayLimits(BaseModel):
     max_reorder_buffer_events: int = Field(default=DEFAULT_MAX_REORDER_BUFFER_EVENTS, ge=1)
     max_reorder_window_ms: int = Field(default=DEFAULT_MAX_REORDER_WINDOW_MS, ge=0)
     max_active_symbols: int = Field(default=DEFAULT_MAX_ACTIVE_SYMBOLS, ge=1)
+    max_open_partitions: int = Field(default=DEFAULT_MAX_OPEN_PARTITIONS, ge=1)
     max_pending_intents: int = Field(default=DEFAULT_MAX_PENDING_INTENTS, ge=1)
     max_checkpoint_bytes: int = Field(default=DEFAULT_MAX_CHECKPOINT_BYTES, ge=1)
     max_processing_seconds: float | None = Field(default=None, gt=0)
@@ -352,6 +359,7 @@ class RunManifest(BaseModel):
 
 __all__ = [
     "DEFAULT_MAX_CHECKPOINT_BYTES",
+    "DEFAULT_MAX_OPEN_PARTITIONS",
     "DEFAULT_MAX_PENDING_INTENTS",
     "DEFAULT_MAX_REORDER_WINDOW_MS",
     "DEFAULT_MEMORY_TARGET_BYTES",

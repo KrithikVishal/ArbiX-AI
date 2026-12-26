@@ -225,14 +225,27 @@ class HistoricalDatasetSource:
         *,
         exchanges: tuple[str, ...] = (),
         symbols: tuple[str, ...] = (),
+        max_tracked_sessions: int = 1_000,
     ) -> Iterator[ScheduledEnvelope]:
         """Bounded k-way chronological merge across matching gzip JSONL partitions.
 
-        Holds at most one head envelope per matching partition in memory — never
-        loads full partitions or the entire dataset. Uses deterministic intra-session
-        ``capture_sequence`` ahead of ``(exchange, symbol)`` when breaking timestamp ties.
+        Memory complexity:
+            ``O(max_open_partitions + max_active_symbols + max_tracked_sessions)``.
+            Holds at most one head envelope per matching partition; never loads full
+            partitions or the entire dataset. Rejects partition counts exceeding
+            ``limits.max_open_partitions`` explicitly with ``ReplayLimitExceededError``.
+
+        Same-session ordering contract (``arrival_time`` mode):
+            Within one ``collector_session_id``, ``capture_sequence`` (and
+            ``capture_monotonic_ns`` when present) is checked against both active
+            heap heads and emitted session bounds. Any timestamp/sequence or
+            monotonic/sequence contradiction raises ``OrderingContradictionError``
+            immediately rather than silently reordering events. Capture sequences
+            are NEVER compared across distinct collector sessions.
         """
         import heapq
+
+        from app.replay.exceptions import OrderingContradictionError
 
         manifest = self.verify()
         base_dir = self._store._safe_dataset_dir(self._dataset_id)
@@ -245,6 +258,12 @@ class HistoricalDatasetSource:
             if (ex_filter is None or part.exchange.lower() in ex_filter)
             and (sym_filter is None or part.symbol.upper() in sym_filter)
         ]
+
+        if len(matching) > self._limits.max_open_partitions:
+            raise ReplayLimitExceededError(
+                f"MAX_OPEN_PARTITIONS_EXCEEDED: {len(matching)} matching partitions "
+                f"exceeds configured max_open_partitions={self._limits.max_open_partitions}."
+            )
 
         seen_pairs: set[tuple[str, str]] = set()
         for part in matching:
@@ -305,24 +324,101 @@ class HistoricalDatasetSource:
             if self._availability_mode == "arrival_time":
                 session_id = ev.collector_session_id or ""
                 seq_rank = (0, ev.capture_sequence) if ev.capture_sequence is not None else (1, 0)
-                return (env.effective_ts, session_id, seq_rank, env.payload_sha256)
+                mono_rank = (
+                    (0, ev.capture_monotonic_ns) if ev.capture_monotonic_ns is not None else (1, 0)
+                )
+                # session_id precedes seq_rank so sequences are NEVER compared across sessions.
+                return (env.effective_ts, session_id, seq_rank, mono_rank, env.payload_sha256)
             seq_rank = (0, ev.sequence_id) if ev.sequence_id is not None else (1, 0)
             return (env.effective_ts, ev.exchange, ev.symbol, seq_rank, env.payload_sha256)
+
+        emitted_session_bounds: dict[str, tuple[int, datetime, int | None]] = {}
+
+        def _check_pair(
+            sid: str,
+            seq_a: int,
+            ts_a: datetime,
+            mono_a: int | None,
+            seq_b: int,
+            ts_b: datetime,
+            mono_b: int | None,
+        ) -> None:
+            if (seq_a < seq_b and ts_a > ts_b) or (seq_a > seq_b and ts_a < ts_b):
+                raise OrderingContradictionError(
+                    f"TIMESTAMP_SEQUENCE_CONTRADICTION: session '{sid}' seq {seq_a} "
+                    f"({ts_a.isoformat()}) contradicts seq {seq_b} ({ts_b.isoformat()})."
+                )
+            if mono_a is not None and mono_b is not None:
+                if (seq_a < seq_b and mono_a > mono_b) or (seq_a > seq_b and mono_a < mono_b):
+                    raise OrderingContradictionError(
+                        f"MONOTONIC_SEQUENCE_CONTRADICTION: session '{sid}' seq {seq_a} "
+                        f"monotonic_ns={mono_a} contradicts seq {seq_b} monotonic_ns={mono_b}."
+                    )
+
+        def _validate_arrival_contradiction(
+            env: ScheduledEnvelope,
+            heap_entries: list[tuple[tuple[object, ...], int, ScheduledEnvelope]],
+        ) -> None:
+            if self._availability_mode != "arrival_time":
+                return
+            ev = env.event
+            sid = ev.collector_session_id
+            seq = ev.capture_sequence
+            if sid is None or seq is None:
+                return
+            if sid not in emitted_session_bounds and len(emitted_session_bounds) >= max_tracked_sessions:
+                raise ReplayLimitExceededError(
+                    f"TRACKED_SESSIONS_LIMIT_EXCEEDED: tracked collector session capacity "
+                    f"{max_tracked_sessions} exceeded during merge."
+                )
+            prev = emitted_session_bounds.get(sid)
+            if prev is not None:
+                _check_pair(sid, seq, env.effective_ts, ev.capture_monotonic_ns, prev[0], prev[1], prev[2])
+            for _, _, other_env in heap_entries:
+                oe = other_env.event
+                if oe.collector_session_id == sid and oe.capture_sequence is not None:
+                    _check_pair(
+                        sid,
+                        seq,
+                        env.effective_ts,
+                        ev.capture_monotonic_ns,
+                        oe.capture_sequence,
+                        other_env.effective_ts,
+                        oe.capture_monotonic_ns,
+                    )
 
         iterators = [_iter_partition(part) for part in matching]
         heap: list[tuple[tuple[object, ...], int, ScheduledEnvelope]] = []
         for idx, it in enumerate(iterators):
             first = next(it, None)
             if first is not None:
+                _validate_arrival_contradiction(first, heap)
                 heapq.heappush(heap, (_merge_key(first), idx, first))
 
         global_ordinal = 0
         while heap:
             _, idx, env = heapq.heappop(heap)
+            ev = env.event
+            if (
+                self._availability_mode == "arrival_time"
+                and ev.collector_session_id is not None
+                and ev.capture_sequence is not None
+            ):
+                sid = ev.collector_session_id
+                prev = emitted_session_bounds.get(sid)
+                if prev is not None:
+                    _check_pair(sid, ev.capture_sequence, env.effective_ts, ev.capture_monotonic_ns, prev[0], prev[1], prev[2])
+                if prev is None or ev.capture_sequence >= prev[0]:
+                    emitted_session_bounds[sid] = (
+                        ev.capture_sequence,
+                        env.effective_ts,
+                        ev.capture_monotonic_ns,
+                    )
             yield env.model_copy(update={"source_ordinal": global_ordinal})
             global_ordinal += 1
             nxt = next(iterators[idx], None)
             if nxt is not None:
+                _validate_arrival_contradiction(nxt, heap)
                 heapq.heappush(heap, (_merge_key(nxt), idx, nxt))
 
 

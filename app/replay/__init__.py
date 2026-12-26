@@ -9,6 +9,7 @@ from app.replay.checkpoint import (
 from app.replay.clock import SimulationClock
 from app.replay.config import (
     DEFAULT_MAX_CHECKPOINT_BYTES,
+    DEFAULT_MAX_OPEN_PARTITIONS,
     DEFAULT_MAX_PENDING_INTENTS,
     DEFAULT_MAX_REORDER_WINDOW_MS,
     DEFAULT_MEMORY_TARGET_BYTES,
@@ -85,6 +86,7 @@ from app.replay.sync import (
 __all__ = [
     "CHECKPOINT_SCHEMA_VERSION",
     "DEFAULT_MAX_CHECKPOINT_BYTES",
+    "DEFAULT_MAX_OPEN_PARTITIONS",
     "DEFAULT_MAX_PARTICIPANTS_PER_TIE",
     "DEFAULT_MAX_PAYLOAD_HASHES_PER_TIE",
     "DEFAULT_MAX_PENDING_INTENTS",
