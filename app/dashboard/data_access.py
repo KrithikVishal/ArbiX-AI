@@ -15,9 +15,14 @@ from typing import Generic, Iterator, TypeVar
 
 from pydantic import BaseModel, ConfigDict
 
-from app.analytics.models import PortfolioAnalyticsSnapshot
+from app.analytics.models import (
+    ExecutionPerformanceReport,
+    PortfolioAnalyticsSnapshot,
+    PortfolioProfitabilityReport,
+)
 from app.analytics.service import AnalyticsService
 from app.dashboard.config import DashboardConfigError
+from app.dashboard.periods import validate_utc_period
 
 _MIN_WAL_RO_SQLITE_VERSION: tuple[int, int, int] = (3, 22, 0)
 
@@ -177,5 +182,49 @@ class DashboardDataAccess:
         snapshot = self._analytics.get_portfolio_analytics(portfolio_id)
         return RetrievedReport(
             report=snapshot,
+            retrieved_at_utc=datetime.now(timezone.utc),
+        )
+
+    def get_profitability_report(
+        self,
+        portfolio_id: str,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> RetrievedReport[PortfolioProfitabilityReport]:
+        """Retrieve a fresh uncached ``PortfolioProfitabilityReport``.
+
+        Validates ``since <= until`` defensively BEFORE calling ``AnalyticsService``.
+        """
+        period_start, period_end = validate_utc_period(since, until)
+        report = self._analytics.get_portfolio_profitability_report(
+            portfolio_id,
+            since=period_start,
+            until=period_end,
+        )
+        return RetrievedReport(
+            report=report,
+            retrieved_at_utc=datetime.now(timezone.utc),
+        )
+
+    def get_execution_performance(
+        self,
+        portfolio_id: str,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> RetrievedReport[ExecutionPerformanceReport]:
+        """Retrieve a fresh uncached ``ExecutionPerformanceReport``.
+
+        Validates ``since <= until`` defensively BEFORE calling ``AnalyticsService``.
+        """
+        period_start, period_end = validate_utc_period(since, until)
+        report = self._analytics.get_execution_performance_report(
+            portfolio_id,
+            since=period_start,
+            until=period_end,
+        )
+        return RetrievedReport(
+            report=report,
             retrieved_at_utc=datetime.now(timezone.utc),
         )
