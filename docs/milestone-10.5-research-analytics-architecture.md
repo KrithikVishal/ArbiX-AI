@@ -1,35 +1,72 @@
-# Milestone 10.5 — Research Analytics Architecture
+# Milestone 10.5 — Research Analytics Architecture (Revised)
 
-> **Status:** Design-only architecture proposal awaiting independent review and explicit approval.
-> **Baseline `HEAD`:** `3d85f0de51651633ce22c7ad20501dc5ecfc6e90`
-> **Constraints:** Python 3.12 · Exact `Decimal` arithmetic · No new mandatory dependencies · No SQLite Schema v1 changes · Offline paper-trading research only · No live trading, exchange credentials, wallets, deposits, or withdrawals.
+> **Status:** Revised design-only architecture proposal awaiting independent review and explicit approval.
+> **Baseline `HEAD`:** `09fba62a8e9f36925839fe59cb0926ab76853b00` (previous approved: `3d85f0de51651633ce22c7ad20501dc5ecfc6e90`)
+> **Constraints:** Python 3.12 · Exact `Decimal` arithmetic · No new mandatory dependencies · No SQLite Schema v1 changes · Library-only (no CLI entry point) · Offline paper-trading research only · No live trading, exchange credentials, wallets, deposits, or withdrawals.
 
-This document specifies the architecture for **Milestone 10.5 (Research Analytics)** — the final milestone of ArbiX AI. It does **not** implement code, modify existing modules, alter database schemas, or add dependencies.
+This document revises the architecture for **Milestone 10.5 (Research Analytics)** — the final milestone of ArbiX AI. It modifies **documentation only**; no production code, tests, dependencies, or database schemas are changed.
+
+---
+
+## Approved Architectural Decisions (Locked)
+
+- Keep **SQLite Schema v1** unchanged (no migration).
+- **Slippage / execution-price deviation** remains `status="unavailable"` without a persisted decision-time reference price. No external decision-price sidecar is added in this milestone.
+- **No new mandatory dependencies** (`numpy`, `pandas`, `scipy` are not required).
+- **Library-only** API for Milestone 10.5; no CLI entry point in this milestone.
+- **Annualized Sharpe / Sortino** remain `status="unavailable"` (`None`) for irregular event-timestamped observations.
+- Preserve the three independently reviewable implementation phases: **10.5a**, **10.5b**, and **10.5c**.
 
 ---
 
 ## 1. Existing Components and Reuse Assessment
 
-All paths and interfaces below were inspected directly at commit `3d85f0de51651633ce22c7ad20501dc5ecfc6e90`.
+All paths and interfaces below were inspected directly in source.
 
 | Component | Verified Location & Interfaces | Reuse Verdict | Verified Gaps / Constraints |
 |---|---|---|---|
-| **SQLite Schema v1** | `app/database/schema.py` (`portfolios`, `portfolio_initial_balances`, `portfolio_balances`, `portfolio_positions`, `portfolio_reservations`, `portfolio_settled_fills`, `executions`, `orders`, `fills`, `ledger_entries`) | Reuse read-only, **no migration** | `executions` includes `risk_assessment_json` (evaluated notional, net profit, net return %, rejection reasons), **not** `strategy_kind`, decision-time top-of-book reference prices, mark-to-market equity curves, fee-conversion provenance, or walk-forward window metadata. |
+| **SQLite Schema v1** | `app/database/schema.py` (`portfolios`, `portfolio_initial_balances`, `portfolio_balances`, `portfolio_positions`, `portfolio_reservations`, `portfolio_settled_fills`, `executions`, `orders`, `fills`, `ledger_entries`) | Reuse read-only, **no migration** | `executions` includes `risk_assessment_json`, **not** `strategy_kind`, decision-time top-of-book reference prices, equity curves, fee-conversion records, or walk-forward window metadata. |
+| **Ledger Settlement Semantics** | `app/trading/portfolio.py:955-1005` (`realized_pnl_adjustment`) | Authoritative contract | Emitted **per sell fill that reduces tracked average-cost inventory**, NOT once per completed round-trip trade. A single execution may emit zero entries (buy-only or untracked-inventory sell), one entry, or multiple entries (partial fills / multi-leg). |
 | **Read-Only DB Adapter** | `app/database/read_only_connection.py` (`ReadOnlyDatabaseConnection`: `mode=ro`, `PRAGMA query_only=ON`, WAL compatible, no write `transaction()`) | Reuse verbatim | Required boundary for all analytics queries over isolated `replay.db`. |
-| **Core Analytics** | `app/analytics/service.py` (`AnalyticsService`: `get_portfolio_analytics()`, `get_execution_performance_report()`, `get_portfolio_profitability_report()`, `get_historical_balance_report()`), `app/analytics/metrics.py` (`compute_rate()`, `compute_average_decimal()`, `compute_duration_statistics()`, `compute_nearest_rank_percentile()`, `compute_fill_ratio()`) | Reuse verbatim | Does **not** compute research-level metrics: trade expectancy, average win/loss, drawdown duration, return volatility, Sortino ratio, capital utilization, turnover, peak capital, cross-run comparison, sensitivity sweeps, or degradation analysis. |
-| **Replay Engine** | `app/replay/engine.py` (`ReplayRunResult`: `status`, `replay_spec_id`, `run_id`, `events_processed`, `executions_attempted`, `executions_persisted`, `executions_rejected`, `ambiguity_count`, `late_dropped_events`, `dropped_unsynced_deltas`, `total_resync_count`, `resync_records_truncated`, `peak_scheduler_buffer`, `financial_output_digest`, `db_path`, `rejection_reasons`, `rejection_reasons_truncated`) | Reuse verbatim | Does not persist `ReplayRunResult` into SQLite; research analytics accepts `ReplayRunResult` / `BacktestResult` objects directly (or serialized JSON sidecar artifacts). |
-| **Backtesting** | `app/backtesting/models.py` (`BacktestConfig`, `BacktestMetrics`, `BacktestResult`, `EquityPoint`, `FeeConversionRecord`), `app/backtesting/metrics.py` (`compute_backtest_metrics()`) | Reuse verbatim | Already computes `initial_equity`, `final_equity`, `gross_pnl`, `total_fees`, `net_pnl`, `realized_pnl`, `unrealized_pnl`, `net_return_percent`, `annualized_return_percent`, `max_drawdown`, `max_drawdown_percent`, `trade_count`, `winning_trades`, `losing_trades`, `win_rate`, `profit_factor`, `sharpe_ratio`, `rejected_opportunities`, `sufficient_sample`, and retains bounded `fee_conversion_records`. **Note:** `BacktestMetrics.sharpe_ratio` currently uses per-trade returns with no explicit annualization/periodicity metadata; research analytics must report sampling assumptions explicitly and mark irregular per-trade ratios as non-annualized. |
-| **Validation** | `app/validation/models.py` (`TimeWindow`, `SplitConfig`, `WalkForwardConfig`, `WalkForwardWindow`, `WindowEvaluation`, `ValidationReport`), `app/validation/validator.py` (`WalkForwardValidator`) | Reuse verbatim | Computes `aggregate_oos_net_pnl`, `aggregate_oos_trades`, `mean_oos_return_percent`, `mean_return_degradation_percent`, `test_period_isolated`, `sufficient_sample`, `limitations`. Does **not** compute per-window consistency ratios (% profitable OOS windows), median/IQR degradation, or parameter-sensitivity summaries. |
-| **Output & Analyst** | `app/analyst/output_writer.py`, `app/analyst/renderers.py` | Reuse pattern (or thin wrapper) | Provides atomic, hard-link-safe exact-`Decimal` JSON and Markdown rendering conventions. No dashboard duplication. |
+| **Core Analytics** | `app/analytics/service.py` (`AnalyticsService`), `app/analytics/metrics.py` | Reuse verbatim | Provides execution counts, fill ratios, duration stats, realized P&L, fees by currency, untracked inventory, and historical balance replay. Does not compute research-level distributions, capital efficiency, or robustness analytics. |
+| **Replay & Backtesting** | `app/replay/engine.py` (`ReplayRunResult`), `app/backtesting/models.py` (`BacktestConfig`, `BacktestMetrics`, `BacktestResult`, `EquityPoint`, `FeeConversionRecord`), `app/backtesting/engine.py` | Reuse verbatim | `EquityPoint.open_exposure` defaults to `Decimal("0")` and is **not populated** by `BacktestEngine.run()`. Historical replay snapshots are **not** persisted into SQLite and must not be assumed available to `ResearchAnalyticsService`. |
+| **Validation** | `app/validation/models.py` (`WalkForwardWindow`, `WindowEvaluation`, `ValidationReport`), `app/validation/validator.py` (`WalkForwardValidator`) | Reuse verbatim | `return_degradation_percent` is computed at `validator.py:73` as `train.net_return_percent - test.net_return_percent` (percentage-point difference, not a ratio). |
+| **Output Pattern** | `app/analyst/output_writer.py`, `app/analyst/renderers.py` | Reuse pattern | Atomic, hard-link-safe exact-`Decimal` JSON and Markdown rendering conventions. |
 
-**Key architectural principle:**
-Research analytics is a **pure, read-only, deterministic aggregation layer** over already-committed `AnalyticsService` reports (via `ReadOnlyDatabaseConnection`), `BacktestResult` objects, and `ValidationReport` objects. It **never** recomputes portfolio balances, fill settlement, or cost basis from scratch, and **never** introduces a second accounting convention or modifies SQLite Schema v1.
+**Core invariant:** Research analytics is a **pure, read-only, deterministic layer** over already-committed `AnalyticsService` reports (via `ReadOnlyDatabaseConnection`), `BacktestResult` objects, and `ValidationReport` objects. It never reconstructs balances, fill settlement, or cost basis with a separate accounting convention.
 
 ---
 
-## 2. Proposed Module and Class Structure
+## 2. Financial Unit of Analysis (Correction 1)
 
-Extend the existing `app/analytics/` package with focused, decoupled research modules (avoiding a parallel top-level package):
+This architecture **does not assume one execution equals one completed trade**.
+
+Based on verified `PortfolioLedger` settlement semantics (`app/trading/portfolio.py:955-1005`), three distinct analytical units are separated and never conflated:
+
+1. **Execution-level (`execution_id`):**
+   - Represents one simulated arbitrage execution attempt (potentially multi-leg, multi-fill, partially filled, or rejected).
+   - Valid execution-level metrics: `execution_status`, `outcome`, `has_residual_exposure`, `executions_persisted`, `executions_rejected`, `execution_duration_seconds`, and `sum(realized_pnl_adjustment)` scoped to that `execution_id`.
+   - **Important:** A buy-only execution or a sell against pre-existing untracked inventory produces **zero** `realized_pnl_adjustment` entries; a cross-exchange execution can close tracked inventory on one venue while opening untracked or residual exposure on another.
+2. **Realized-event / fill-level (`fill_id` with `realized_pnl_adjustment`):**
+   - One ledger entry per sell fill that reduces tracked average-cost inventory (`closed_qty > 0`).
+   - Captures exact realized P&L delta net of that sell fill's quote fee and removed average cost basis.
+   - **Not** equivalent to a completed arbitrage round-trip trade.
+3. **Position-level (`(exchange_id, symbol)`):**
+   - Tracks spot average-cost inventory (`quantity`, `cost_basis`, `average_entry_price`, `gross_quantity_acquired`, `total_buy_fees_base`, `total_buy_fees_quote_equivalent`, `untracked_sold_quantity`, `realized_pnl`, `unrealized_pnl`).
+   - Partial closes reduce `quantity` and `cost_basis` proportionally; open inventory retains `quantity > 0` and `unrealized_pnl=None` in Schema v1 without a contemporaneous mark price.
+   - **Residual exposure:** Reported as a conservative boolean flag (`has_residual_exposure`) from incomplete executions — never treated as a numeric exposure total.
+4. **Completed-trade-level (round-trip attribution):**
+   - **Not natively recorded** in Schema v1 or `PortfolioLedger`.
+   - Therefore:
+     - **Realized-event statistics** (labeled strictly `basis="realized_pnl_adjustment_event"`, e.g., positive/negative/flat realized-event count and sum) may be reported with explicit caveats.
+     - **Completed-trade win rate, loss rate, average win/loss, payoff ratio, trade expectancy, and profit factor** are reported as `status="unavailable"` (`value=None`) unless the caller explicitly provides a validated, deterministic `TradeOutcome` sequence representing closed round-trip trades (with documented attribution rules).
+     - `ResearchAnalyticsService` **never** silently substitutes `realized_pnl_adjustment` entries or execution-level P&L sums as completed-trade win rate/expectancy/profit factor.
+
+---
+
+## 3. Proposed Module and Class Structure
+
+Extend `app/analytics/` with four additive, library-only modules (no parallel package, no CLI):
 
 ```text
 app/analytics/
@@ -39,186 +76,166 @@ app/analytics/
 ├── models.py                     # Existing Milestones 7.0–7.3 models (unchanged)
 ├── repository.py                 # Existing read-only SQLite queries (unchanged)
 ├── service.py                    # Existing AnalyticsService (unchanged)
-├── research_models.py            # [NEW] Immutable Pydantic v2 research models & provenance
+├── research_models.py            # [NEW] Immutable Pydantic v2 models, AnnotatedMetric, provenance
 ├── research_metrics.py           # [NEW] Pure Decimal statistical & capital-efficiency functions
-├── research_service.py           # [NEW] ResearchAnalyticsService orchestrating single/multi-run reports
-└── research_renderer.py          # [NEW] Deterministic JSON & Markdown research report renderers
+├── research_service.py           # [NEW] ResearchAnalyticsService orchestrating read-only reports
+└── research_renderer.py          # [NEW] Deterministic canonical JSON & Markdown renderers
 ```
 
-### Core Classes / Models
-- `MetricValue[T]` / `AnnotatedMetric`: pairs a numeric value (`Decimal | None`) with `status: Literal["available", "unavailable", "insufficient_sample"]`, `unit: str`, `formula_id: str`, `source_refs: tuple[str, ...]`, and `warning: str | None`.
-- `SamplingAssumptions`: explicit `basis: Literal["per_trade", "regular_time_series"]`, `period_seconds: int | None`, `annualization_factor: Decimal | None`, `risk_free_rate: Decimal`, `observation_count: int`.
-- `ResearchPerformanceSummary`: net/gross P&L, return %, realized vs. mark-to-market P&L, trade expectancy, win/loss rates, profit factor, average win/loss, payoff ratio, max drawdown, drawdown duration, return volatility, Sharpe, Sortino (with `SamplingAssumptions`).
-- `ResearchExecutionSummary`: execution success/rejection rates, realized vs. expected profitability (from `executions.risk_assessment_json` where present), fee impact & per-currency fee breakdown (from `fee_conversion_records` and `PortfolioProfitabilityReport`), slippage/deviation status (explicitly `"unavailable"` when reference price is absent), order/fill statistics (reused from `ExecutionPerformanceReport`).
-- `ExposureAndCapitalSummary`: capital utilization, inventory exposure, holding duration (only when paired open/close data exists), turnover, peak capital requirement.
-- `ResearchBreakdowns`: breakdowns by `strategy_kind`, `symbol`, `exchange`, `exchange_pair`, `market_regime` (explicitly `"unavailable"` unless externally labeled), `time_period`, and `walk_forward_window`.
-- `RobustnessReport`: IS vs. OOS comparison, cross-window consistency, sensitivity sweep summaries (fees, slippage, latency, execution assumptions), and stress-scenario degradation.
-- `ResearchReport`: top-level immutable report combining all sections, `provenance` (commit/engine versions, `replay_spec_id`, `dataset_manifest_sha256`, `financial_output_digest`, retrieval timestamps, read-transaction count), `data_availability_matrix`, `warnings`, and deterministic `report_sha256`.
-
----
-
-## 3. Data Flow
-
-```mermaid
-flowchart TD
-    RDB[("Isolated replay.db\n(Schema v1, read-only)")] --> RO["ReadOnlyDatabaseConnection\n(mode=ro, query_only=ON)"]
-    RO --> AS["AnalyticsService\n(existing M7.0–M7.3 reports)"]
-    BT["BacktestResult\n(equity_curve, metrics,\nfee_conversion_records, replay_result)"] --> RS["ResearchAnalyticsService"]
-    WF["ValidationReport\n(windows, IS/OOS metrics,\ndegradation)"] --> RS
-    SW["Sensitivity / Stress Runs\n(sequence of BacktestResult)"] --> RS
-    AS --> RS
-    RS --> RM["research_metrics.py\n(pure exact-Decimal math,\nexplicit None / warnings)"]
-    RM --> RR["ResearchReport\n(immutable, provenance,\ndata availability, warnings)"]
-    RR --> REN["research_renderer.py\n(canonical JSON & Markdown)"]
-```
-
-**Separation of truth:**
-- Committed trade/balance/fill/ledger truth → `AnalyticsService` via `ReadOnlyDatabaseConnection`.
-- Mark-to-market equity curve, drawdown, and fee-conversion provenance → `BacktestResult` (with explicit check that `replay_result.financial_output_digest == backtest_result.financial_output_digest`).
-- Train/test/walk-forward isolation provenance → `ValidationReport` (verifies `test_period_isolated is True`).
-- No live exchange calls, no write transactions, no re-implementation of settlement or cost-basis accounting.
+### Key Models
+- `MetricStatus = Literal["available", "unavailable", "insufficient_sample"]`
+- `AnnotatedMetric`: `value: Decimal | None`, `status: MetricStatus`, `unit: str`, `formula_id: str`, `source_refs: tuple[str, ...]`, `warning: str | None = None`.
+- `SamplingAssumptions`: `basis: Literal["per_completed_trade", "regular_time_series", "irregular_event_series"]`, `period_seconds: int | None`, `annualization_factor: Decimal | None`, `risk_free_rate_per_period: Decimal`, `mar_per_period: Decimal`, `observation_count: int`, `missing_interval_count: int`.
+- `CanonicalResearchPayload`: deterministic financial/research data covered by `report_sha256` (see §6).
+- `OperationalProvenance`: explicitly separated nondeterministic runtime metadata **excluded** from `report_sha256` (see §6).
+- `ResearchReport`: combines `payload: CanonicalResearchPayload`, `provenance: OperationalProvenance`, `report_sha256: str`, and `warnings: tuple[str, ...]`.
 
 ---
 
 ## 4. Metric Definitions, Formulas, Units, and Assumptions
 
-All monetary math uses exact finite `Decimal` (rejecting `bool`, `float`, `NaN`, `Infinity`). **Every** metric records its unit, formula, source data, assumptions, and failure/`None` condition.
+All monetary math uses exact finite `Decimal` (rejecting `bool`, `float`, `NaN`, `Infinity`).
 
 ### 4.1 Performance Metrics
 
-| Metric | Formula | Unit | Source Data | Assumptions / `None` / Warning Behavior |
+| Metric | Formula | Unit | Source Data | `None` / `insufficient_sample` / `unavailable` Rule |
 |---|---|---|---|---|
-| **Net P&L** | `final_equity - initial_equity` (mark-to-market) and `realized_pnl` (separate field) | `quote_currency` | `BacktestMetrics` / `PortfolioProfitabilityReport` | Never merges realized and unrealized without labeling both. |
-| **Gross P&L** | `net_pnl + total_fees_quote` | `quote_currency` | `BacktestMetrics` + `fee_conversion_records` | Equals net P&L plus all quote-converted fees. |
-| **Net Return %** | `(net_pnl / initial_equity) * 100` | `%` | `BacktestMetrics` | `None` if `initial_equity <= 0`. Denominator is always initial total mark-to-market equity. |
-| **Win Rate / Loss Rate** | `winning_trades / trade_count`; `losing_trades / trade_count` (breakeven counted separately as `flat_trades`) | fraction `[0, 1]` | Per-execution `realized_pnl_adjustment` deltas | `None` when `trade_count == 0`. Breakeven trades are neither wins nor losses. |
-| **Average Win / Average Loss** | `sum(wins) / winning_trades`; `abs(sum(losses)) / losing_trades` | `quote_currency` | Per-execution `realized_pnl_adjustment` | `None` when `winning_trades == 0` / `losing_trades == 0`. |
-| **Payoff Ratio** | `avg_win / avg_loss` | ratio | Above | `None` when `avg_loss is None` or `== 0`. |
-| **Profit Factor** | `sum(wins) / abs(sum(losses))` | ratio | Above | `None` when gross losses `== 0` (never reports `Infinity`). |
-| **Trade Expectancy** | `(win_rate * avg_win) - (loss_rate * avg_loss)` (equivalently `sum(trade_pnls) / trade_count`) | `quote_currency / trade` | Per-execution `realized_pnl_adjustment` | `None` when `trade_count == 0`. Flagged `insufficient_sample` when `trade_count < min_sample_trades` (default `30`). |
-| **Maximum Drawdown (abs / %)** | `max(peak_i - equity_i)` and `max((peak_i - equity_i) / peak_i * 100)` | `quote_currency` / `%` | `BacktestResult.equity_curve` | Computed on **total mark-to-market equity**, never realized P&L alone. `None` if curve empty. |
-| **Max Drawdown Duration** | Longest contiguous interval `(t_end - t_start)` where `equity(t) < prior_peak` (including unrecovered tail marked `is_unrecovered=True`) | `seconds` | `BacktestResult.equity_curve` | `None` if curve has `< 2` points or zero drawdown; flags `is_unrecovered=True` when peak is never regained before `end_utc`. |
-| **Return Volatility** | Sample std dev: `sqrt(sum((r_i - mean_r)^2) / (n - 1))` | fraction | Regular-interval equity returns OR per-trade returns | `None` if `n < 2` or variance `< 0`. Never treats missing intervals as `0` return. |
-| **Sharpe Ratio** | `(mean_r - rf_per_period) / std_dev_r` (optional annualization `* sqrt(annualization_factor)` **only** when `basis == "regular_time_series"` and interval is verified uniform) | dimensionless | Regular-interval returns (default `rf=0`) | `None` if `n < min_ratio_observations` (default `30` for regular series; explicitly flagged if computed on `< 30` exploratory), `std_dev == 0`, or irregular sampling without explicit `basis="per_trade"` opt-in. |
-| **Sortino Ratio** | `(mean_r - mar_per_period) / downside_deviation`, where `downside_deviation = sqrt(sum(min(0, r_i - mar)^2) / n)` | dimensionless | Same return series & `SamplingAssumptions` | `None` if `n < min_ratio_observations`, downside count `== 0`, or `downside_deviation == 0`. Never reports `Infinity`. |
+| **Net P&L (mark-to-market)** | `final_equity - initial_equity` | `quote_currency` | `BacktestMetrics` | Separate from `realized_pnl`; `unavailable` if no `BacktestResult`. |
+| **Realized P&L** | Sum of `realized_pnl_adjustment` per currency | native quote currency | `PortfolioProfitabilityReport` | Never sums distinct currencies. |
+| **Gross P&L** | `net_pnl + total_fees_quote` | `quote_currency` | `BacktestMetrics` + `fee_conversion_records` | Only when all fees convert cleanly to `quote_currency`. |
+| **Net Return %** | `(net_pnl / initial_equity) * 100` | `%` | `BacktestMetrics` | `None` if `initial_equity <= 0`. |
+| **Win / Loss / Flat Rate** | `wins / n`, `losses / n`, `flats / n` | fraction `[0, 1]` | Caller-supplied `completed_trades` only | `unavailable` if no completed-trade attribution; `None` if `n == 0`. |
+| **Average Win / Average Loss** | `sum(wins) / n_wins`, `abs(sum(losses)) / n_losses` | `quote_currency` | Caller-supplied `completed_trades` only | `unavailable` without trade attribution; `None` if denominator `== 0`. |
+| **Payoff Ratio** | `avg_win / avg_loss` | ratio | Above | `None` if `avg_loss is None` or `== 0`. |
+| **Profit Factor** | `sum(wins) / abs(sum(losses))` | ratio | Caller-supplied `completed_trades` only | `None` if gross losses `== 0` (never `Infinity`). |
+| **Trade Expectancy** | `sum(trade_pnls) / n` | `quote_currency / trade` | Caller-supplied `completed_trades` only | `unavailable` without trade attribution; `None` if `n == 0`; `status="insufficient_sample"` (value **preserved**) if `0 < n < min_sample_trades`. |
+| **Maximum Drawdown (abs / %)** | `max(peak_i - equity_i)` / `max((peak_i - equity_i) / peak_i * 100)` | `quote_currency` / `%` | `BacktestResult.equity_curve` | Computed on total mark-to-market equity; `unavailable` if curve empty. |
+| **Max Drawdown Duration** | Longest contiguous `(t_end - t_start)` where `equity(t) < prior_peak` | `seconds` | `BacktestResult.equity_curve` | `None` if `< 2` points or zero drawdown; flags `is_unrecovered=True` if unrecovered at `end_utc`. |
+| **Return Volatility** | Sample std dev: `sqrt(sum((r_i - mean_r)^2) / (n - 1))` | fraction | Verified return series | `None` if `n < 2`. Preserved with `status="insufficient_sample"` if `2 <= n < threshold`. |
+| **Sharpe Ratio** | `(mean_r - rf_per_period) / std_dev_r` | dimensionless | See §4.6 | **Undefined (`None`)** if `n < 2` or `std_dev_r == 0`. Preserved with `status="insufficient_sample"` if mathematically defined but `n < threshold`. Annualized Sharpe is `unavailable` (`None`) on irregular event-timestamped series. |
+| **Sortino Ratio** | `(mean_r - mar_per_period) / sqrt(sum(min(0, r_i - mar)^2) / n)` | dimensionless | See §4.6 | **Undefined (`None`)** if `n < 2`, no downside observations, or downside deviation `== 0`. Preserved with `status="insufficient_sample"` if mathematically defined but `n < threshold`. Annualized Sortino is `unavailable` (`None`) on irregular series. |
 
 ### 4.2 Execution Analytics
 
-| Metric | Formula | Unit | Source Data | Assumptions / Limitations |
+| Metric | Formula | Unit | Source Data | Status / Caveat |
 |---|---|---|---|---|
-| **Success / Rejection Rates** | `executions_persisted / executions_attempted`; `executions_rejected / executions_attempted` | fraction | `ReplayRunResult` | `None` when `executions_attempted == 0`. Keeps execution-time risk rejections separate from strategy non-opportunities. |
-| **Realized vs. Expected Profitability** | `realized_exec_pnl - expected_net_profit` (where `expected_net_profit` comes from `executions.risk_assessment_json.evaluated_net_profit` and `realized_exec_pnl` from `realized_pnl_adjustment` entries for that `execution_id`) | `quote_currency` & `%` | `executions.risk_assessment_json` + `ledger_entries` | `unavailable` if `evaluated_net_profit` is absent/null in `risk_assessment_json`. Never fabricates expected profit. |
-| **Fee Impact (% of Gross Profit / Notional)** | `total_fees_quote / gross_pnl * 100` (when `gross_pnl > 0`); `total_fees_quote / total_executed_notional * 100` | `%` | `fee_conversion_records` + `BacktestMetrics` | `None` if denominator `<= 0`. Warns explicitly if `fee_conversion_records_truncated is True` (aggregate `total_fees` remains exact). |
-| **Fee-Currency Breakdown** | Sum of `fee_amount` by `(exchange_id, fee_currency)` and sum of `fee_in_quote` by `source` (`quote_currency`, `fill_execution_price`, `venue_mark_price`) | native & `quote_currency` | `fee_conversion_records` + `PortfolioProfitabilityReport` | Never sums distinct native currencies together. |
-| **Slippage / Price Deviation** | `unavailable` in Schema v1 without reference decision price | `bps` / `quote_currency` | Future external reference-price attachment only | **Explicit limitation:** Current `orders`/`fills` tables do **not** persist decision-time mid/top-of-book prices. Must report `status="unavailable"` rather than guessing zero slippage. |
-| **Order & Fill Statistics** | Reused verbatim: `fill_ratio`, `fill_ratio_distribution`, `unfilled_quantity`, `has_mixed_leg_fills`, duration stats (`min`/`mean`/`p50`/`p95`/`max`) | counts / ratios / `seconds` | `ExecutionPerformanceReport` | Never duplicated from `app/analytics/service.py`. |
+| **Success / Rejection Rates** | `executions_persisted / executions_attempted`; `executions_rejected / executions_attempted` | fraction | `ReplayRunResult` | `None` when `executions_attempted == 0`. |
+| **Realized vs. Expected Profitability** | `exec_realized_pnl - evaluated_net_profit` | `quote_currency` | `executions.risk_assessment_json` + `ledger_entries` | `unavailable` if `evaluated_net_profit` is absent/null or execution is not closed. |
+| **Fee Impact (% of Gross / Notional)** | `total_fees_quote / gross_pnl * 100` (if `gross_pnl > 0`); `total_fees_quote / executed_notional * 100` | `%` | `fee_conversion_records` + `SymbolAnalyticsBreakdown` | Warns if `fee_conversion_records_truncated is True`. |
+| **Fee-Currency Breakdown** | Native sum by `(exchange_id, fee_currency)` and quote sum by `source` | native & `quote_currency` | `PortfolioProfitabilityReport` + `fee_conversion_records` | Never sums distinct native currencies together. |
+| **Slippage / Price Deviation** | — | — | Not in Schema v1 | Always `status="unavailable"`, `value=None` (approved decision; no sidecar). |
+| **Order & Fill Statistics** | Reused verbatim from `ExecutionPerformanceReport` | counts / ratios / `seconds` | `AnalyticsService` | Zero duplicated calculation. |
 
-### 4.3 Exposure and Capital Efficiency
+### 4.3 Inventory Valuation (Correction 2)
 
-| Metric | Formula | Unit | Source Data | Assumptions / Limitations |
-|---|---|---|---|---|
-| **Peak Capital Requirement** | `max(reserved_or_deployed_notional_t)` across observed executions / equity curve (with fallback `initial_equity` labeled as allocated capital) | `quote_currency` | `BacktestResult.equity_curve` + executed order notionals | Explicitly distinguishes **allocated** capital (`initial_equity`) from **deployed** trade notional (`sum(fill_qty * fill_price)`). |
-| **Capital Utilization** | Time-weighted or event-weighted `deployed_notional / total_equity` | fraction `[0, 1]` | `equity_curve` (if `open_exposure` populated) or execution notionals | `unavailable` when `open_exposure` series is not populated; never reports misleading `0`. |
-| **Inventory Exposure** | End-of-run and peak per-`(exchange_id, currency)` balance totals & quote-equivalent values | native & `quote_currency` | `HistoricalBalanceReport` + venue mark prices | Quote-equivalent marked `"unavailable"` when no valid contemporaneous venue price exists. |
-| **Holding Duration** | Interval from position open (`quantity: 0 -> > 0`) to close (`quantity: > 0 -> 0`) per `(exchange_id, symbol)` | `seconds` | Canonical fill replay (`fills` + `executions`) | `unavailable` for positions still open at `end_utc` or seeded with pre-existing untracked inventory. |
-| **Turnover** | `total_executed_notional_quote / mean_equity_quote` (or `initial_equity` when curve has `< 2` points, explicitly labeled) | multiple (`x`) | `SymbolAnalyticsBreakdown.executed_notional_quote` + `equity_curve` | `None` if denominator `<= 0`. |
+- **Native inventory exposure (`status="available"`):** Always reported per `(exchange_id, currency)` from persisted `portfolio_balances` and per `(exchange_id, symbol)` from `portfolio_positions` (`quantity`, `cost_basis`, `untracked_sold_quantity`). Never mixes currencies.
+- **Quote-equivalent inventory exposure:**
+  - Requires an **explicitly supplied, contemporaneous, venue-specific valuation source** keyed by `(exchange_id, BASE/QUOTE)` with verified UTC timestamps matching the valuation point (within configured `max_book_age_seconds`).
+  - `ResearchAnalyticsService` **must NOT** assume historical replay order-book snapshots remain accessible or reside in SQLite.
+  - **Fee-conversion marks (`FeeConversionRecord.conversion_price`) must NEVER be reused as general inventory marks**, because they reflect fill-time fee conversion for specific executed fills rather than contemporaneous portfolio-wide venue quotes.
+  - Whenever a valid contemporaneous venue-specific valuation source is absent or stale for any non-quote holding, quote-equivalent exposure is reported as `status="unavailable"`, `value=None` with an explicit warning identifying the missing `(exchange_id, currency)`.
 
-### 4.4 Research Breakdowns
+### 4.4 Peak Capital Requirement & Efficiency (Correction 3)
 
-- **By Strategy (`strategy_kind`):** sourced from `BacktestConfig.strategy_kind` (never guessed from DB alone).
-- **By Trading Pair (`symbol`):** reused from `SymbolAnalyticsBreakdown` / `SymbolProfitabilityBreakdown`.
-- **By Exchange & Exchange Pair:** reused from `ExchangeAnalyticsBreakdown` / `ExchangeProfitabilityBreakdown`; exchange pairs `(buy_exchange, sell_exchange)` derived from multi-leg execution orders (single-exchange executions labeled separately).
-- **By Market Conditions:** explicit `status="unavailable"` unless caller supplies deterministic external regime tags (e.g., spread/volatility buckets computed from historical snapshots with zero look-ahead).
-- **By Time Period:** UTC calendar day / custom non-overlapping UTC windows (reusing `AnalyticsService` period filtering with `since <= until` validation).
-- **By Walk-Forward Window:** directly wraps `ValidationReport.windows` preserving `index`, `train`, `test`, `purge_gap_seconds`, and `selected_params`.
+Three distinct capital concepts are separated and **never conflated**:
 
-### 4.5 Robustness Analysis
+1. **Allocated initial equity (`initial_equity`):** Total mark-to-market value of initial balances at `start_utc` (`quote_currency`). **Not** labeled as peak capital requirement.
+2. **Cumulative executed notional & turnover:** `sum(filled_quantity * fill_price)` per symbol/quote currency, and `turnover = total_executed_notional / mean_equity`. **Not** labeled as peak capital requirement.
+3. **Peak simultaneous capital deployed or reserved (`peak_capital_requirement`):**
+   - Defined as `max_t(deployed_capital_t + reserved_capital_t)` across a **time-resolved exposure series**.
+   - **Current codebase fact:** `EquityPoint.open_exposure` in `app/backtesting/models.py` defaults to `Decimal("0")` and is **not populated** by `BacktestEngine.run()`.
+   - Therefore, unless the caller supplies a verified, time-resolved simultaneous exposure series, `peak_capital_requirement` and `capital_utilization` **must** return `status="unavailable"`, `value=None` with explanation `"TIME_RESOLVED_EXPOSURE_UNAVAILABLE"`.
+4. **Holding duration:** Reported from paired position open (`0 -> > 0`) to close (`> 0 -> 0`) transitions in canonical fill replay; `status="unavailable"` for still-open positions or untracked initial inventory.
 
-- **In-Sample vs. Out-of-Sample:** per-window `in_sample_metrics`, `out_of_sample_metrics`, `return_degradation_percent`, plus `median_degradation`, `iqr_degradation`, and `pct_profitable_oos_windows` (`count(oos_net_pnl > 0) / len(windows)`).
-- **Sensitivity Analysis:** deterministic aggregation across a sequence of `BacktestResult` runs varying one explicit axis (`fee_rate`, `slippage_percent`, `max_venue_skew_ms`, `max_book_age_seconds`, or `min_profit_percent`), verifying all runs share identical `dataset_manifest_sha256` and `initial_balances`.
-- **Stress-Scenario Degradation:** delta between baseline `BacktestResult` and labeled stress `BacktestResult`s (e.g., spike, outage, L2 gap resync), reporting P&L delta, drawdown delta, and execution-count delta.
+### 4.5 Research Breakdowns
 
----
+- **By Strategy (`strategy_kind`):** from `BacktestConfig.strategy_kind` (never inferred from DB alone).
+- **By Symbol / Exchange / Exchange Pair:** reused from `AnalyticsService` breakdowns; exchange pairs `(buy_exchange, sell_exchange)` derived from multi-leg orders.
+- **By Market Conditions:** `status="unavailable"` unless caller supplies deterministic, zero-look-ahead regime labels.
+- **By Time Period:** UTC calendar day or caller-defined non-overlapping UTC windows.
+- **By Walk-Forward Window:** directly wraps `ValidationReport.windows`.
 
-## 5. Input Validation and Insufficient-Data Behavior
+### 4.6 Statistical Metric Semantics (Correction 6)
 
-| Condition | Exact Behavior |
-|---|---|
-| Zero trades (`trade_count == 0`) | `win_rate=None`, `loss_rate=None`, `avg_win=None`, `avg_loss=None`, `payoff_ratio=None`, `profit_factor=None`, `expectancy=None`, `sharpe_ratio=None`, `sortino_ratio=None`, `sufficient_sample=False`, warning `"ZERO_TRADES"`. |
-| Zero variance / zero downside deviation | `sharpe_ratio=None` / `sortino_ratio=None` (never `Infinity`, `NaN`, or `0`). Warning `"ZERO_VARIANCE"` / `"ZERO_DOWNSIDE_DEVIATION"`. |
-| Missing intervals in time series | **Never** forward-filled with zero returns. Missing gaps are counted in `missing_interval_count` and flagged `"IRREGULAR_SAMPLING"`; annualized Sharpe/Sortino suppressed (`None`). |
-| `< min_sample_trades` (default `30`) | `sufficient_sample=False` with explicit `"INSUFFICIENT_SAMPLE"` warning. Ratios are suppressed or marked `status="insufficient_sample"` — never presented as conclusive. |
-| Missing expected profit or reference price | `status="unavailable"`, value `None`, warning citing exact missing source field. |
-| Truncated upstream diagnostics | Propagates `fee_conversion_records_truncated`, `rejection_reasons_truncated`, `resync_records_truncated` into `ResearchReport.warnings`. |
-| Cross-run digest / manifest mismatch in sensitivity sweep | Fails loudly with `AnalyticsDataError("INCOMPATIBLE_RESEARCH_INPUTS")` before aggregating. |
-| `bool`, `float`, `NaN`, `Infinity`, or naive timestamps | Rejected strictly at Pydantic validation time. |
-
----
-
-## 6. Determinism and Reproducibility Strategy
-
-- Every `ResearchReport` carries a canonical exact-`Decimal` SHA-256 `report_sha256` computed over sorted JSON keys (`separators=(",", ":")`, `allow_nan=False`), excluding wall-clock generation timestamps (`generated_at_utc`) and host file paths.
-- Input provenance pins `replay_spec_id`, `dataset_manifest_sha256`, `financial_output_digest`, `python_version`, `sqlite_version`, and `pydantic_version`.
-- Two research reports generated from identical `BacktestResult` / `ValidationReport` / `replay.db` inputs produce bit-for-bit identical `report_sha256` regardless of execution time or host path.
-- JSON/Markdown serialization reuses the atomic, hard-link-safe writer pattern from `app/analyst/output_writer.py`.
+- **Return series distinction (`SamplingAssumptions.basis`):**
+  - `per_completed_trade`: dimensionless return per closed trade (`trade_pnl / capital_base_for_trade`). Irregularly spaced in calendar time; **never annualized**.
+  - `regular_time_series`: mark-to-market return over verified uniform UTC intervals `period_seconds` (`(equity_t - equity_{t-1}) / equity_{t-1}`). Missing intervals are **never** forward-filled with `0`; `missing_interval_count` is reported explicitly and annualization is disabled if any interval is missing.
+  - `irregular_event_series`: event-timestamped `BacktestResult.equity_curve`. **Annualized Sharpe and Sortino are strictly `status="unavailable"` (`None`)**.
+- **Units & periodicity for `rf` and `mar`:**
+  - `risk_free_rate_per_period` (`rf`, default `Decimal("0")`) and `mar_per_period` (`mar`, default `Decimal("0")`) are expressed in the **exact same per-period fractional unit** as the return series (e.g., `0.0001` for 1 bps per day on a daily series, not an unscaled annual rate).
+  - Callers supplying an annual rate must explicitly convert it using the declared `annualization_factor` prior to evaluation.
+- **Sample-size threshold vs. mathematical undefinedness:**
+  - **Mathematically undefined** (`n < 2`, `std_dev == 0`, zero downside observations, `downside_deviation == 0`, `gross_losses == 0`, `initial_equity <= 0`) → `value=None`, `status="unavailable"`.
+  - **Mathematically valid but small sample** (`2 <= n < min_ratio_observations`, default `30`) → **preserve the exact `Decimal` value** and mark `status="insufficient_sample"` with an explicit warning.
+  - Default thresholds (`min_sample_trades = 30`, `min_ratio_observations = 30`) are configurable **exploratory heuristics**, **NOT** guarantees of statistical significance.
 
 ---
 
-## 7. Walk-Forward and Out-of-Sample Evaluation Contracts
+## 5. Walk-Forward Degradation Semantics (Correction 5)
 
-- `ResearchAnalyticsService.analyze_validation(report: ValidationReport)` strictly requires `report.test_period_isolated is True`; otherwise raises `AnalyticsDataError("TEST_PERIOD_NOT_ISOLATED")`.
-- Re-verifies every `WindowEvaluation` satisfies `(w.test.start_utc - w.train.end_utc).total_seconds() >= w.purge_gap_seconds` (rejecting any overlap with `DATA_LEAKAGE_DETECTED`).
-- Never selects, ranks, or re-optimizes strategy parameters using out-of-sample metrics.
-- Reports both aggregate OOS totals and per-window dispersion (`min`, `median`, `max`, `iqr`, `pct_profitable_oos_windows`) so one lucky window cannot mask broad degradation.
+Directly grounded in `app/validation/validator.py:73`:
 
----
-
-## 8. Performance and Memory Constraints
-
-- All database reads execute through `ReadOnlyDatabaseConnection` with parameterized SQL queries and existing indexes (`idx_orders_execution`, `idx_fills_execution`, `idx_ledger_portfolio_seq`).
-- Per-execution and per-fill aggregations stream in single passes where practical; retained detailed samples (e.g., per-execution expected-vs-realized delta list) are explicitly bounded via a configurable `max_detail_records` (default `10_000`) with exact aggregate counts and `*_truncated` flags.
-- Sensitivity/stress comparisons accept pre-computed `BacktestResult` summaries rather than holding all raw SQLite connections or full event streams open simultaneously.
-- No new mandatory dependencies (`numpy`, `pandas`, `scipy` are **not** required; `Decimal.sqrt()` and pure-Python sorting handle all statistics deterministically).
-
----
-
-## 9. Testing Strategy
-
-1. **Pure metric unit tests (`tests/test_research_metrics.py`):**
-   - Exact hand-verified `Decimal` results for expectancy, win/loss/flat rates, avg win/loss, payoff ratio, profit factor, drawdown & unrecovered drawdown duration, sample std dev, Sharpe, Sortino, turnover.
-   - Edge cases: zero trades, all wins (profit factor `None`, Sortino `None`), all losses, zero variance, irregular sampling, missing intervals (never zero-filled), `NaN`/`Infinity`/`bool`/`float` rejection.
-2. **Service & provenance tests (`tests/test_research_analytics_service.py`):**
-   - Single-run research report from real `BacktestEngine` run against isolated `replay.db` via `ReadOnlyDatabaseConnection`.
-   - Realized vs. expected profitability extracted from `executions.risk_assessment_json`.
-   - Slippage explicitly reported as `"unavailable"` when no reference price exists.
-   - Fee-currency breakdown reconciling with `fee_conversion_records` (including truncation propagation).
-   - Holding duration on open vs. closed positions and untracked inventory.
-3. **Validation & robustness tests (`tests/test_research_robustness.py`):**
-   - Rejection of `test_period_isolated=False` and overlapping train/test windows (`DATA_LEAKAGE_DETECTED`).
-   - Cross-window consistency, degradation dispersion, single-lucky-window detection.
-   - Sensitivity sweep mismatch rejection (`INCOMPATIBLE_RESEARCH_INPUTS`).
-4. **Determinism, renderer & adversarial tests (`tests/test_research_renderer.py`):**
-   - Identical `report_sha256` across repeated runs with differing wall-clock timestamps.
-   - JSON/Markdown round-trip preserving exact `Decimal` strings (no float rounding).
-   - Read-only enforcement (zero write queries, zero schema modifications).
-   - Bounded detail retention with exact counts and truncation flags.
+- **Exact per-window degradation formula:**
+  $$\text{degradation\_pp}_w = R^{\text{IS}}_w - R^{\text{OOS}}_w$$
+  where $R^{\text{IS}}_w$ is `window.in_sample_metrics.net_return_percent` and $R^{\text{OOS}}_w$ is `window.out_of_sample_metrics.net_return_percent`.
+  - **Units:** Percentage points (`pp`), not a relative ratio.
+  - **Zero / negative in-sample return:** Because the formula is a difference (no $R^{\text{IS}}_w$ denominator), zero or negative IS returns do **not** cause division-by-zero or sign-inversion artifacts. A relative ratio (`(IS - OOS) / |IS|`) is **not** computed unless explicitly requested as a separate diagnostic (and returns `None` when $R^{\text{IS}}_w == 0$).
+  - **Invalid IS return (`None` or non-finite):** `degradation_pp_w = None`, `status="unavailable"`; excluded from aggregate dispersion stats and counted in `unavailable_window_count`.
+- **Differing window durations:**
+  - Train and test windows commonly have different durations (e.g., 4h train vs. 2h test). Unannualized `net_return_percent` over unequal durations is **not directly rate-comparable**.
+  - Every `WindowEvaluation` summary explicitly reports `train_duration_seconds`, `test_duration_seconds`, and `duration_mismatch_warning = (train_duration != test_duration)`.
+  - For anchored walk-forward mode (where train duration grows each window), cross-window IS-vs-OOS comparisons are explicitly flagged `"ANCHORED_DURATION_GROWTH"`.
+- **Aggregation weighting:**
+  - Primary summary statistics (`mean_oos_return_percent`, `median_oos_return_percent`, `mean_degradation_pp`, `median_degradation_pp`, `iqr_degradation_pp`, `pct_profitable_oos_windows`) are **equally weighted across valid windows** (explicitly labeled `weighting="equal_window"`).
+  - Capital- or execution-weighted aggregates are **separate optional fields** (never silently blended with equal-window means).
+- **Missing or insufficient windows:**
+  - Windows with `status="unavailable"` metrics are excluded from mean/median/IQR denominators and explicitly counted in `excluded_window_count`.
+  - Windows with `sufficient_sample=False` remain visible in per-window results, are flagged `insufficient_sample`, and force `report.sufficient_sample=False` with an explicit warning when total valid OOS windows `< 3` or aggregate OOS trades `< min_sample_trades`.
+- **Zero OOS leakage invariant:**
+  - Verifies `report.test_period_isolated is True` and `(w.test.start_utc - w.train.end_utc).total_seconds() >= w.purge_gap_seconds` for every window; rejects violations with `AnalyticsDataError("DATA_LEAKAGE_DETECTED")`.
+  - Research analytics never selects, ranks, or adjusts strategy parameters using out-of-sample metrics.
 
 ---
 
-## 10. Implementation Sequence (Independently Reviewable Sub-Milestones)
+## 6. Report Determinism and Canonical Digest (Correction 4)
+
+Full `ResearchReport` objects contain legitimate nondeterministic operational metadata, so this architecture **does not claim bit-for-bit identical full report files across runs**.
+
+Instead, every `ResearchReport` is split cleanly into two top-level sections:
+
+1. **`payload: CanonicalResearchPayload` (hashed by `report_sha256`):**
+   - Strictly deterministic financial/research data: `replay_spec_id`, `dataset_manifest_sha256`, `financial_output_digest`, `performance_summary`, `execution_summary`, `exposure_and_capital_summary`, `breakdowns`, `robustness_summary`, `data_availability_matrix`, and canonical `warnings` (sorted).
+   - **Digest rule:** Canonical JSON (`sort_keys=True`, `separators=(",", ":")`, `allow_nan=False`), `Decimal` formatted without `-0` or exponent drift, `datetime` as UTC ISO-8601 `+00:00`, hashed with SHA-256.
+   - **Reproducibility claim:** Identical `CanonicalResearchPayload` inputs produce **identical `report_sha256`**, even across different run times or host paths.
+2. **`provenance: OperationalProvenance` (EXCLUDED from `report_sha256`):**
+   - `generated_at_utc` (wall-clock report generation timestamp)
+   - `section_retrieval_timestamps_utc` (per-query read timestamps)
+   - `distinct_read_transactions` (operational SQLite read-transaction count)
+   - `source_db_path` / host filesystem strings
+   - `python_version`, `sqlite_version`, `pydantic_version`, `platform`, `engine_version` (preserved as audit provenance without introducing nondeterminism into financial calculations).
+
+---
+
+## 7. Performance, Memory, and Dependency Constraints
+
+- All DB reads execute through `ReadOnlyDatabaseConnection` using parameterized SQL and existing Schema v1 indexes.
+- Detailed per-execution / per-fill diagnostic lists are explicitly bounded by `max_detail_records` (default `10_000`) with exact aggregate counts and `*_truncated` flags.
+- Sensitivity/stress comparisons operate over pre-computed `BacktestResult` summaries (no simultaneous open DB connections or full event streams).
+- Zero new mandatory dependencies. Zero SQLite schema changes. Library-only API.
+
+---
+
+## 8. Testing Strategy
+
+1. **Pure metrics (`tests/test_research_metrics.py`):** Hand-verified `Decimal` expectancy, win/loss/flat rates, avg win/loss, payoff ratio, profit factor, drawdown & unrecovered duration, volatility, Sharpe, Sortino, turnover. Edge cases: zero trades, all wins, zero variance, `2 <= n < 30` preserving exact value with `status="insufficient_sample"`, irregular sampling suppressing annualized ratios, missing intervals never zero-filled.
+2. **Unit-of-analysis & valuation (`tests/test_research_analytics_service.py`):** Verifies `realized_pnl_adjustment` is never conflated with completed round-trip trades; native vs. unavailable quote-equivalent inventory exposure; fee-conversion marks never reused for inventory valuation; `peak_capital_requirement` returning `status="unavailable"` when `open_exposure` is unpopulated; slippage returning `status="unavailable"`; truncation flag propagation.
+3. **Walk-forward & robustness (`tests/test_research_robustness.py`):** Percentage-point degradation formula, zero/negative IS return without division errors, unequal train/test duration warnings, anchored duration-growth flag, equal-window weighting, exclusion counts for unavailable windows, `DATA_LEAKAGE_DETECTED` and `INCOMPATIBLE_RESEARCH_INPUTS` rejections.
+4. **Determinism & renderers (`tests/test_research_renderer.py`):** Identical `report_sha256` across different `generated_at_utc`, host paths, and `distinct_read_transactions`; JSON/Markdown exact-`Decimal` fidelity; strict read-only boundary.
+
+---
+
+## 9. Implementation Sequence (Locked)
 
 1. **10.5a — Models & Pure Metrics:** `app/analytics/research_models.py`, `app/analytics/research_metrics.py`, `tests/test_research_metrics.py`.
-   - *Gate:* Exact `Decimal` math, explicit `SamplingAssumptions`, zero-trade/zero-variance/irregular-interval safeguards.
 2. **10.5b — Research Service & Robustness:** `app/analytics/research_service.py`, additive exports in `app/analytics/__init__.py`, `tests/test_research_analytics_service.py`, `tests/test_research_robustness.py`.
-   - *Gate:* Strictly reuses `AnalyticsService`, `ReadOnlyDatabaseConnection`, `BacktestResult`, and `ValidationReport`; enforces OOS isolation and truncation propagation; no Schema v1 changes.
-3. **10.5c — Deterministic Renderers & End-to-End Integration:** `app/analytics/research_renderer.py`, `tests/test_research_renderer.py`.
-   - *Gate:* Reproducible `report_sha256`, exact-`Decimal` JSON/Markdown output, full pytest suite passing, final ArbiX AI sign-off.
-
----
-
-## 11. Unresolved Questions for Review Approval
-
-1. **Default sample-size thresholds:** Proposed `min_sample_trades = 30` and `min_ratio_observations = 30`. Confirm whether stricter or configurable thresholds are preferred.
-2. **Slippage reference price source:** Confirm whether Milestone 10.5 should strictly report slippage as `"unavailable"` (preserving Schema v1 unchanged) rather than introducing an optional external sidecar file for decision-time top-of-book prices.
-3. **CLI / Analyst integration:** Should Milestone 10.5 expose a thin `python -m app.analytics.research` CLI or keep research report generation library-only in 10.5c?
-4. **Regular-interval equity resampling:** `BacktestResult.equity_curve` is currently event-timestamped (irregular). Confirm that annualized Sharpe/Sortino should remain `None` unless the caller supplies a verified regular-interval return series.
+3. **10.5c — Deterministic Renderers & End-to-End Tests:** `app/analytics/research_renderer.py`, `tests/test_research_renderer.py`.
