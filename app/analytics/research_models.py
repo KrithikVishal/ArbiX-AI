@@ -21,12 +21,14 @@ import platform as _platform
 import re
 import sqlite3
 import sys
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from types import MappingProxyType
 from typing import Any, Literal
 
 import pydantic
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 from app.data.models import _normalize_utc_timestamp
 
@@ -43,6 +45,7 @@ DEFAULT_MIN_RATIO_OBSERVATIONS = 30
 DEFAULT_MAX_DETAIL_RECORDS = 10_000
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_ALLOWED_KEY_TYPES = (str, int, bool, bytes)
 
 
 def to_exact_decimal(value: object, field_name: str) -> Decimal:
@@ -81,15 +84,110 @@ def _normalize_optional_utc(value: object) -> datetime | None:
     return _normalize_required_utc(value)
 
 
+def _canonical_decimal_str(value: Decimal) -> str:
+    """Format a finite Decimal canonically without using Decimal.normalize() or context precision.
+
+    Guarantees:
+    - Preserves every significant digit regardless of active Decimal context.
+    - Numerically equivalent values (e.g. ``1.0`` and ``1.00``) produce identical strings.
+    - Negative zero (e.g. ``-0.00``) canonicalizes to ``"0"``.
+    - Never emits scientific/exponent notation.
+    - Never converts through binary float.
+    """
+    if not value.is_finite():
+        raise ValueError("Non-finite Decimal cannot be canonicalized.")
+    sign, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int):
+        raise ValueError("Non-finite Decimal cannot be canonicalized.")
+    if not digits or all(d == 0 for d in digits):
+        return "0"
+    digits_str = "".join(str(d) for d in digits).lstrip("0")
+    if exponent >= 0:
+        int_part = digits_str + ("0" * exponent)
+        frac_part = ""
+    else:
+        scale = -exponent
+        if len(digits_str) <= scale:
+            int_part = "0"
+            frac_part = ("0" * (scale - len(digits_str))) + digits_str
+        else:
+            int_part = digits_str[:-scale]
+            frac_part = digits_str[-scale:]
+        frac_part = frac_part.rstrip("0")
+    prefix = "-" if sign else ""
+    return f"{prefix}{int_part}.{frac_part}" if frac_part else f"{prefix}{int_part}"
+
+
+def _freeze_canonical_value(value: object) -> object:
+    """Recursively convert nested containers into deeply immutable representations."""
+    if value is None or isinstance(value, (str, bytes, int, bool, datetime)):
+        return value
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("Canonical payload Decimal values must be finite.")
+        return value
+    if isinstance(value, float):
+        raise TypeError("Canonical payload must not contain binary float values; use Decimal.")
+    if isinstance(value, bytearray):
+        return bytes(value)
+    if isinstance(value, BaseModel):
+        if not value.model_config.get("frozen", False):
+            raise TypeError(
+                f"Embedded BaseModel '{type(value).__name__}' in canonical payload must be frozen."
+            )
+        return value
+    if isinstance(value, Mapping):
+        frozen_items: dict[object, object] = {}
+        for k, v in value.items():
+            if not isinstance(k, _ALLOWED_KEY_TYPES):
+                raise TypeError(
+                    f"Unsupported mapping key type in canonical payload: {type(k).__name__}."
+                )
+            frozen_items[k] = _freeze_canonical_value(v)
+        return MappingProxyType(frozen_items)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_canonical_value(item) for item in value)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_canonical_value(item) for item in value)
+    if isinstance(value, Sequence):
+        return tuple(_freeze_canonical_value(item) for item in value)
+    raise TypeError(
+        f"Unsupported value type in canonical payload: {type(value).__name__}."
+    )
+
+
+def _unfreeze_for_json(value: object) -> object:
+    """Convert frozen payload containers into plain JSON-serializable Python types."""
+    if isinstance(value, BaseModel):
+        return _unfreeze_for_json(value.model_dump(mode="python"))
+    if isinstance(value, Decimal):
+        return _canonical_decimal_str(value)
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).isoformat()
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, Mapping):
+        return {
+            str(k): _unfreeze_for_json(v)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(value, (set, frozenset)):
+        return sorted((_unfreeze_for_json(item) for item in value), key=str)
+    if isinstance(value, (list, tuple)):
+        return [_unfreeze_for_json(item) for item in value]
+    return value
+
+
 def _canonicalize_for_digest(value: object) -> object:
     if isinstance(value, BaseModel):
         return _canonicalize_for_digest(value.model_dump(mode="python"))
     if isinstance(value, Decimal):
-        normalized = value.normalize()
-        return "0" if normalized == Decimal("0") else format(normalized, "f")
+        return _canonical_decimal_str(value)
     if isinstance(value, datetime):
         return value.astimezone(timezone.utc).isoformat()
-    if isinstance(value, dict):
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, Mapping):
         return {
             str(k): _canonicalize_for_digest(v)
             for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
@@ -388,20 +486,66 @@ class RobustnessSummary(BaseModel):
 class CanonicalResearchPayload(BaseModel):
     """Deterministic research inputs & metrics covered by ``ResearchReport.report_sha256``."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
 
     replay_spec_id: str | None = None
     dataset_manifest_sha256: str | None = None
     financial_output_digest: str | None = None
-    backtest_input_summary: dict[str, Any] = Field(default_factory=dict)
-    validation_input_summary: dict[str, Any] = Field(default_factory=dict)
+    backtest_input_summary: MappingProxyType = Field(default_factory=lambda: MappingProxyType({}))
+    validation_input_summary: MappingProxyType = Field(default_factory=lambda: MappingProxyType({}))
     performance_summary: ResearchPerformanceSummary
     execution_summary: ResearchExecutionSummary
     exposure_and_capital_summary: ExposureAndCapitalSummary
-    breakdowns: dict[str, Any] = Field(default_factory=dict)
+    breakdowns: MappingProxyType = Field(default_factory=lambda: MappingProxyType({}))
     robustness_summary: RobustnessSummary | None = None
-    data_availability_matrix: dict[str, MetricStatus] = Field(default_factory=dict)
+    data_availability_matrix: MappingProxyType = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
     warnings: tuple[str, ...] = ()
+
+    @field_validator(
+        "backtest_input_summary",
+        "validation_input_summary",
+        "breakdowns",
+        mode="before",
+    )
+    @classmethod
+    def freeze_nested_mappings(cls, value: object, info: object) -> MappingProxyType:
+        field_name = getattr(info, "field_name", "mapping")
+        if not isinstance(value, Mapping):
+            raise ValueError(f"{field_name} must be a mapping.")
+        frozen = _freeze_canonical_value(value)
+        assert isinstance(frozen, MappingProxyType)
+        return frozen
+
+    @field_validator("data_availability_matrix", mode="before")
+    @classmethod
+    def freeze_availability_matrix(cls, value: object) -> MappingProxyType:
+        if not isinstance(value, Mapping):
+            raise ValueError("data_availability_matrix must be a mapping.")
+        valid_statuses = ("available", "unavailable", "insufficient_sample")
+        frozen_items: dict[str, MetricStatus] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError("data_availability_matrix keys must be strings.")
+            if v not in valid_statuses:
+                raise ValueError(
+                    f"data_availability_matrix['{k}'] has invalid status {v!r}."
+                )
+            frozen_items[k] = v  # type: ignore[assignment]
+        return MappingProxyType(frozen_items)
+
+    @field_serializer(
+        "backtest_input_summary",
+        "validation_input_summary",
+        "breakdowns",
+        "data_availability_matrix",
+        when_used="json",
+    )
+    def serialize_frozen_mappings(self, value: MappingProxyType) -> dict[str, Any]:
+        result = _unfreeze_for_json(value)
+        assert isinstance(result, dict)
+        return result
 
     def canonical_sha256(self) -> str:
         """Compute deterministic SHA-256 over this payload (excludes operational provenance)."""

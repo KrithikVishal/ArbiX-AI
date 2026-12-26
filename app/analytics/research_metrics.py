@@ -18,7 +18,7 @@ Guarantees:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from app.analytics.research_models import (
@@ -36,6 +36,22 @@ from app.analytics.research_models import (
     WindowDegradationSummary,
     to_exact_decimal,
 )
+
+
+def _timedelta_to_exact_decimal_seconds(delta: timedelta) -> Decimal:
+    """Convert a timedelta to exact Decimal seconds without float or context rounding."""
+    total_us = (
+        delta.days * 86_400_000_000
+        + delta.seconds * 1_000_000
+        + delta.microseconds
+    )
+    sign = "-" if total_us < 0 else ""
+    abs_us = abs(total_us)
+    whole, frac = divmod(abs_us, 1_000_000)
+    if frac == 0:
+        return Decimal(f"{sign}{whole}")
+    frac_str = f"{frac:06d}".rstrip("0")
+    return Decimal(f"{sign}{whole}.{frac_str}")
 
 
 def _unavailable(
@@ -224,22 +240,25 @@ def compute_drawdown_summary(
     peak_ts = parsed[0][0]
     max_dd = Decimal("0")
     max_dd_pct = Decimal("0")
-    best_peak_ts: datetime | None = parsed[0][0]
-    best_trough_ts: datetime | None = parsed[0][0]
+    max_dd_peak_ts: datetime | None = None
+    max_dd_trough_ts: datetime | None = None
+    max_dd_recovery_ts: datetime | None = None
+    active_dd_is_max_dd = False
 
     dd_start_ts: datetime | None = None
     max_dur_s = Decimal("0")
     max_dur_unrecovered = False
-    best_recovery_ts: datetime | None = None
 
     for ts, eq in parsed:
         if eq >= peak_eq:
             if dd_start_ts is not None:
-                dur = Decimal(str((ts - dd_start_ts).total_seconds()))
+                dur = _timedelta_to_exact_decimal_seconds(ts - dd_start_ts)
                 if dur > max_dur_s:
                     max_dur_s = dur
                     max_dur_unrecovered = False
-                    best_recovery_ts = ts
+                if active_dd_is_max_dd:
+                    max_dd_recovery_ts = ts
+                    active_dd_is_max_dd = False
                 dd_start_ts = None
             peak_eq = eq
             peak_ts = ts
@@ -249,21 +268,20 @@ def compute_drawdown_summary(
             dd = peak_eq - eq
             if dd > max_dd:
                 max_dd = dd
-                best_peak_ts = peak_ts
-                best_trough_ts = ts
+                max_dd_peak_ts = peak_ts
+                max_dd_trough_ts = ts
+                max_dd_recovery_ts = None
+                active_dd_is_max_dd = True
             if peak_eq > Decimal("0"):
                 dd_pct = (dd / peak_eq) * Decimal("100")
                 if dd_pct > max_dd_pct:
                     max_dd_pct = dd_pct
 
-    is_unrecovered = False
     if dd_start_ts is not None:
-        is_unrecovered = True
-        tail_dur = Decimal(str((parsed[-1][0] - dd_start_ts).total_seconds()))
+        tail_dur = _timedelta_to_exact_decimal_seconds(parsed[-1][0] - dd_start_ts)
         if tail_dur >= max_dur_s:
             max_dur_s = tail_dur
             max_dur_unrecovered = True
-            best_recovery_ts = None
 
     if len(parsed) < 2:
         dur_metric = _unavailable("seconds", "max_drawdown_duration_seconds", "INSUFFICIENT_CURVE_POINTS", refs)
@@ -283,10 +301,10 @@ def compute_drawdown_summary(
         max_drawdown=_metric(max_dd, unit=target_ccy, formula_id="max_drawdown_abs", source_refs=refs),
         max_drawdown_percent=pct_metric,
         max_drawdown_duration_seconds=dur_metric,
-        is_unrecovered=is_unrecovered,
-        peak_timestamp_utc=best_peak_ts if max_dd > Decimal("0") else None,
-        trough_timestamp_utc=best_trough_ts if max_dd > Decimal("0") else None,
-        recovery_timestamp_utc=best_recovery_ts,
+        is_unrecovered=max_dur_unrecovered,
+        peak_timestamp_utc=max_dd_peak_ts if max_dd > Decimal("0") else None,
+        trough_timestamp_utc=max_dd_trough_ts if max_dd > Decimal("0") else None,
+        recovery_timestamp_utc=max_dd_recovery_ts if max_dd > Decimal("0") else None,
     )
 
 
@@ -297,33 +315,50 @@ def compute_equity_returns(
 ) -> tuple[tuple[Decimal, ...], int]:
     """Compute fractional equity returns without ever forward-filling missing intervals.
 
-    When ``period_seconds`` is specified, only consecutive points spaced by exactly
-    ``period_seconds`` produce a return; larger gaps increment ``missing_interval_count``
-    and are NOT filled with zero returns.
+    When ``period_seconds`` is specified:
+    - Exact one-period step (``delta == period_seconds``): computes return unless
+      prior equity is ``<= 0`` (in which case it is skipped and counted as 1 missing).
+    - Exact multi-period gap (``delta == k * period_seconds`` for ``k >= 2``):
+      skips return and counts ``k - 1`` missing scheduled observations.
+    - Non-integral multiple gap (``delta > period_seconds``, not divisible by
+      ``period_seconds``): skips return and counts ``floor(delta / period_seconds)``
+      missing scheduled observations (equivalent to ``ceil(delta / period_seconds) - 1``).
+      For example, ``t=0`` to ``t=150`` with ``period_seconds=60`` counts 2 missing
+      observations (``t=60`` and ``t=120``).
+    - Shorter-than-period gap (``0 < delta < period_seconds``) or duplicate timestamp
+      (``delta == 0``): off-grid; skips return and counts 1 missing/invalid interval.
     """
-    if period_seconds is not None and period_seconds < 1:
-        raise ValueError("period_seconds must be >= 1.")
+    if period_seconds is not None and (
+        isinstance(period_seconds, bool) or not isinstance(period_seconds, int) or period_seconds < 1
+    ):
+        raise ValueError("period_seconds must be an integer >= 1.")
     if len(equity_points) < 2:
         return (), 0
 
+    period_td = timedelta(seconds=period_seconds) if period_seconds is not None else None
+    one_us = timedelta(microseconds=1)
     returns: list[Decimal] = []
     missing_intervals = 0
     for i in range(1, len(equity_points)):
         prev_ts, prev_eq = equity_points[i - 1]
         cur_ts, cur_eq = equity_points[i]
-        if prev_ts.tzinfo is None or cur_ts.tzinfo is None:
+        if (
+            prev_ts.tzinfo is None
+            or prev_ts.utcoffset() is None
+            or cur_ts.tzinfo is None
+            or cur_ts.utcoffset() is None
+        ):
             raise ValueError("Equity timestamps must be timezone-aware UTC datetimes.")
         if cur_ts < prev_ts:
             raise ValueError("Equity timestamps must be non-decreasing.")
         prev_dec = to_exact_decimal(prev_eq, "equity")
         cur_dec = to_exact_decimal(cur_eq, "equity")
 
-        if period_seconds is not None:
-            delta_s = (cur_ts - prev_ts).total_seconds()
-            if delta_s != float(period_seconds):
-                if delta_s > float(period_seconds):
-                    gap_steps = int(delta_s // period_seconds) - 1
-                    missing_intervals += max(1, gap_steps)
+        if period_td is not None:
+            delta_td = cur_ts - prev_ts
+            if delta_td != period_td:
+                if delta_td > period_td:
+                    missing_intervals += (delta_td - one_us) // period_td
                 else:
                     missing_intervals += 1
                 continue
@@ -595,13 +630,13 @@ def compute_quote_equivalent_exposure(
                 f"MISSING_VENUE_MARK:{ex}:{ccy}/{quote_ccy}",
             )
         price, mark_ts = entry
-        if mark_ts.tzinfo is None or mark_ts > at_ts:
+        if mark_ts.tzinfo is None or mark_ts.utcoffset() is None or mark_ts > at_ts:
             return _unavailable(
                 quote_ccy,
                 "quote_equivalent_inventory_exposure",
                 f"INVALID_OR_FUTURE_VENUE_MARK:{ex}:{ccy}/{quote_ccy}",
             )
-        age_s = Decimal(str((at_ts - mark_ts).total_seconds()))
+        age_s = _timedelta_to_exact_decimal_seconds(at_ts - mark_ts)
         if age_s > max_age:
             return _unavailable(
                 quote_ccy,
@@ -618,23 +653,65 @@ def compute_quote_equivalent_exposure(
     )
 
 
+def _require_non_negative_int(item: Mapping[str, object], key: str, pos: int) -> int:
+    if key not in item:
+        raise ValueError(f"Window[{pos}] is missing required field '{key}'.")
+    raw = item[key]
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            f"Window[{pos}]['{key}'] must be an integer (not bool or float); got {type(raw).__name__}."
+        )
+    if raw < 0:
+        raise ValueError(f"Window[{pos}]['{key}'] must be non-negative; got {raw}.")
+    return raw
+
+
+def _require_optional_return_decimal(item: Mapping[str, object], key: str, pos: int) -> Decimal | None:
+    if key not in item:
+        raise ValueError(f"Window[{pos}] is missing required field '{key}'.")
+    raw = item[key]
+    if raw is None:
+        return None
+    return to_exact_decimal(raw, f"windows[{pos}]['{key}']")
+
+
+def _require_optional_bool(
+    item: Mapping[str, object],
+    key: str,
+    *,
+    default: bool,
+    pos: int,
+) -> bool:
+    if key not in item:
+        return default
+    raw = item[key]
+    if not isinstance(raw, bool):
+        raise ValueError(
+            f"Window[{pos}]['{key}'] must be a bool when supplied; got {type(raw).__name__}."
+        )
+    return raw
+
+
 def compute_walk_forward_robustness(
     *,
     mode: WalkForwardMode,
-    windows: Sequence[dict[str, object]],
+    windows: Sequence[Mapping[str, object]],
     min_sample_trades: int = DEFAULT_MIN_SAMPLE_TRADES,
 ) -> RobustnessSummary:
     """Compute equal-window walk-forward degradation (``R_IS - R_OOS`` in percentage points).
 
     Each item in ``windows`` must supply:
-    - ``window_index`` (int)
-    - ``in_sample_return_percent`` (Decimal | None)
-    - ``out_of_sample_return_percent`` (Decimal | None)
-    - ``train_duration_seconds`` (int)
-    - ``test_duration_seconds`` (int)
-    - ``oos_trade_count`` (int)
+    - ``window_index`` (non-negative int)
+    - ``in_sample_return_percent`` (exact Decimal | int | str | None)
+    - ``out_of_sample_return_percent`` (exact Decimal | int | str | None)
+    - ``train_duration_seconds`` (non-negative int)
+    - ``test_duration_seconds`` (non-negative int)
+    - ``oos_trade_count`` (non-negative int)
     - ``sufficient_sample`` (bool, optional)
     """
+    if isinstance(min_sample_trades, bool) or not isinstance(min_sample_trades, int) or min_sample_trades < 1:
+        raise ValueError("min_sample_trades must be an integer >= 1.")
+
     summaries: list[WindowDegradationSummary] = []
     valid_oos_returns: list[Decimal] = []
     valid_degradations: list[Decimal] = []
@@ -644,16 +721,21 @@ def compute_walk_forward_robustness(
     train_durations: list[int] = []
     warnings: list[str] = []
 
-    for item in windows:
-        idx = int(item["window_index"])  # type: ignore[arg-type]
-        is_ret_raw = item.get("in_sample_return_percent")
-        oos_ret_raw = item.get("out_of_sample_return_percent")
-        is_ret = to_exact_decimal(is_ret_raw, "in_sample_return_percent") if is_ret_raw is not None else None
-        oos_ret = to_exact_decimal(oos_ret_raw, "out_of_sample_return_percent") if oos_ret_raw is not None else None
-        train_dur = int(item["train_duration_seconds"])  # type: ignore[arg-type]
-        test_dur = int(item["test_duration_seconds"])  # type: ignore[arg-type]
-        oos_trades = int(item.get("oos_trade_count", 0))  # type: ignore[arg-type]
-        win_sufficient = bool(item.get("sufficient_sample", oos_trades >= min_sample_trades))
+    for pos, item in enumerate(windows):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"Window[{pos}] must be a mapping; got {type(item).__name__}.")
+        idx = _require_non_negative_int(item, "window_index", pos)
+        is_ret = _require_optional_return_decimal(item, "in_sample_return_percent", pos)
+        oos_ret = _require_optional_return_decimal(item, "out_of_sample_return_percent", pos)
+        train_dur = _require_non_negative_int(item, "train_duration_seconds", pos)
+        test_dur = _require_non_negative_int(item, "test_duration_seconds", pos)
+        oos_trades = _require_non_negative_int(item, "oos_trade_count", pos)
+        win_sufficient = _require_optional_bool(
+            item,
+            "sufficient_sample",
+            default=oos_trades >= min_sample_trades,
+            pos=pos,
+        )
 
         train_durations.append(train_dur)
         aggregate_oos_trades += oos_trades

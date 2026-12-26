@@ -650,3 +650,255 @@ def test_walk_forward_robustness_insufficient_sample_and_empty() -> None:
     empty = compute_walk_forward_robustness(mode="rolling", windows=[])
     assert empty.valid_window_count == 0
     assert empty.mean_degradation_pp.status == "unavailable"
+
+
+# ---------------------------------------------------------------------------
+# Milestone 10.5a corrective review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_canonical_payload_is_deeply_immutable_and_json_serializable() -> None:
+    import json
+    from decimal import localcontext
+    from types import MappingProxyType
+
+    caller_backtest = {"meta": {"tags": ["a", "b"], "nested": {"limit": Decimal("10")}}}
+    caller_validation = {"folds": [{"id": 1}]}
+    caller_breakdowns = {"by_venue": {"binance": [Decimal("1.5"), Decimal("2.5")]}}
+    caller_matrix = {"turnover": "available"}
+
+    base = _sample_payload()
+    payload = CanonicalResearchPayload(
+        replay_spec_id=base.replay_spec_id,
+        dataset_manifest_sha256=base.dataset_manifest_sha256,
+        financial_output_digest=base.financial_output_digest,
+        backtest_input_summary=caller_backtest,
+        validation_input_summary=caller_validation,
+        performance_summary=base.performance_summary,
+        execution_summary=base.execution_summary,
+        exposure_and_capital_summary=base.exposure_and_capital_summary,
+        breakdowns=caller_breakdowns,
+        data_availability_matrix=caller_matrix,
+        warnings=base.warnings,
+    )
+    digest_before = payload.canonical_sha256()
+
+    # Mutate caller-provided nested dicts/lists after construction
+    caller_backtest["meta"]["tags"].append("mutated")  # type: ignore[attr-defined]
+    caller_backtest["meta"]["nested"]["limit"] = Decimal("999")  # type: ignore[index]
+    caller_validation["folds"].append({"id": 2})
+    caller_breakdowns["by_venue"]["binance"].append(Decimal("99"))
+    caller_matrix["turnover"] = "unavailable"
+
+    assert payload.canonical_sha256() == digest_before
+    assert payload.backtest_input_summary["meta"]["tags"] == ("a", "b")
+    assert payload.backtest_input_summary["meta"]["nested"]["limit"] == Decimal("10")
+    assert payload.breakdowns["by_venue"]["binance"] == (Decimal("1.5"), Decimal("2.5"))
+    assert payload.data_availability_matrix["turnover"] == "available"
+
+    # Stored mappings and nested mappings/sequences are immutable
+    assert isinstance(payload.backtest_input_summary, MappingProxyType)
+    assert isinstance(payload.backtest_input_summary["meta"], MappingProxyType)
+    assert isinstance(payload.validation_input_summary, MappingProxyType)
+    assert isinstance(payload.breakdowns, MappingProxyType)
+    assert isinstance(payload.data_availability_matrix, MappingProxyType)
+
+    with pytest.raises(TypeError):
+        payload.backtest_input_summary["meta"]["nested"]["limit"] = Decimal("0")  # type: ignore[index]
+    with pytest.raises(TypeError):
+        payload.breakdowns["by_venue"]["kraken"] = ()  # type: ignore[index]
+    with pytest.raises(TypeError):
+        payload.data_availability_matrix["slippage"] = "available"  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        payload.backtest_input_summary["meta"]["tags"].append("x")  # type: ignore[attr-defined]
+
+    # Reject binary float inside nested canonical payload summaries
+    with pytest.raises((TypeError, ValidationError)):
+        CanonicalResearchPayload(
+            backtest_input_summary={"bad": 1.25},
+            performance_summary=base.performance_summary,
+            execution_summary=base.execution_summary,
+            exposure_and_capital_summary=base.exposure_and_capital_summary,
+        )
+
+    # JSON serialization remains deterministic and preserves exact Decimals
+    dumped = payload.model_dump(mode="json")
+    parsed_json = json.loads(payload.model_dump_json())
+    assert dumped["backtest_input_summary"]["meta"]["nested"]["limit"] == "10"
+    assert parsed_json["breakdowns"]["by_venue"]["binance"] == ["1.5", "2.5"]
+    with localcontext() as ctx:
+        ctx.prec = 4
+        assert payload.canonical_sha256() == digest_before
+
+
+def test_decimal_canonicalization_is_context_independent() -> None:
+    from decimal import localcontext
+    from app.analytics.research_models import _canonical_decimal_str
+
+    base = _sample_payload()
+    high_1 = Decimal("1." + "0" * 32 + "1")
+    high_2 = Decimal("1." + "0" * 32 + "2")
+
+    with localcontext() as ctx:
+        ctx.prec = 4
+        assert _canonical_decimal_str(high_1) == "1." + "0" * 32 + "1"
+        assert _canonical_decimal_str(high_2) == "1." + "0" * 32 + "2"
+        assert _canonical_decimal_str(high_1) != _canonical_decimal_str(high_2)
+        assert _canonical_decimal_str(Decimal("1.0")) == _canonical_decimal_str(Decimal("1.00"))
+        assert _canonical_decimal_str(Decimal("-0.000")) == "0"
+        assert _canonical_decimal_str(Decimal("1E+3")) == "1000"
+        assert _canonical_decimal_str(Decimal("0.000100")) == "0.0001"
+
+    p1 = CanonicalResearchPayload(
+        backtest_input_summary={"v": high_1},
+        performance_summary=base.performance_summary,
+        execution_summary=base.execution_summary,
+        exposure_and_capital_summary=base.exposure_and_capital_summary,
+    )
+    p2 = CanonicalResearchPayload(
+        backtest_input_summary={"v": high_2},
+        performance_summary=base.performance_summary,
+        execution_summary=base.execution_summary,
+        exposure_and_capital_summary=base.exposure_and_capital_summary,
+    )
+    assert p1.canonical_sha256() != p2.canonical_sha256()
+
+
+def test_drawdown_recovery_attribution_with_separate_longest_duration() -> None:
+    # DD1: 100 -> 50 -> 100 (magnitude 50, duration 30s, recovered at t=30)
+    # DD2: 100 -> 90 -> 110 (magnitude 10, duration 120s, recovered at t=150)
+    recovered_curve = [
+        (_ts(0), Decimal("100")),
+        (_ts(10), Decimal("50")),
+        (_ts(30), Decimal("100")),
+        (_ts(40), Decimal("90")),
+        (_ts(150), Decimal("110")),
+    ]
+    dd = compute_drawdown_summary(recovered_curve, currency="USDT")
+    assert dd.max_drawdown.value == Decimal("50")
+    assert dd.max_drawdown_percent.value == Decimal("50")
+    assert dd.peak_timestamp_utc == _ts(0)
+    assert dd.trough_timestamp_utc == _ts(10)
+    assert dd.recovery_timestamp_utc == _ts(30)
+    assert dd.max_drawdown_duration_seconds.value == Decimal("120")
+    assert dd.is_unrecovered is False
+
+    # DD2 still unrecovered at end of curve (magnitude 10, tail duration 100s)
+    unrecovered_tail = [
+        (_ts(0), Decimal("100")),
+        (_ts(10), Decimal("50")),
+        (_ts(30), Decimal("100")),
+        (_ts(40), Decimal("90")),
+        (_ts(130), Decimal("95")),
+    ]
+    dd2 = compute_drawdown_summary(unrecovered_tail, currency="USDT")
+    assert dd2.max_drawdown.value == Decimal("50")
+    assert dd2.recovery_timestamp_utc == _ts(30)
+    assert dd2.max_drawdown_duration_seconds.value == Decimal("100")
+    assert dd2.max_drawdown_duration_seconds.warning == "UNRECOVERED_DRAWDOWN"
+    assert dd2.is_unrecovered is True
+
+
+def test_compute_equity_returns_boundary_cases() -> None:
+    # Exact one-period step
+    rets, missing = compute_equity_returns(
+        [(_ts(0), Decimal("100")), (_ts(60), Decimal("110"))],
+        period_seconds=60,
+    )
+    assert rets == (Decimal("0.1"),)
+    assert missing == 0
+
+    # Exact multi-period gap (t=0 -> t=180 misses t=60 and t=120 => 2)
+    rets, missing = compute_equity_returns(
+        [(_ts(0), Decimal("100")), (_ts(180), Decimal("120"))],
+        period_seconds=60,
+    )
+    assert rets == ()
+    assert missing == 2
+
+    # Non-integral multiple gap (t=0 -> t=150 misses t=60 and t=120 => 2)
+    rets, missing = compute_equity_returns(
+        [(_ts(0), Decimal("100")), (_ts(150), Decimal("120"))],
+        period_seconds=60,
+    )
+    assert rets == ()
+    assert missing == 2
+
+    # Shorter-than-period gap
+    rets, missing = compute_equity_returns(
+        [(_ts(0), Decimal("100")), (_ts(30), Decimal("105"))],
+        period_seconds=60,
+    )
+    assert rets == ()
+    assert missing == 1
+
+    # Duplicate timestamp
+    rets, missing = compute_equity_returns(
+        [(_ts(0), Decimal("100")), (_ts(0), Decimal("105"))],
+        period_seconds=60,
+    )
+    assert rets == ()
+    assert missing == 1
+
+    # Missing/non-positive prior equity
+    rets, missing = compute_equity_returns(
+        [(_ts(0), Decimal("0")), (_ts(60), Decimal("105"))],
+        period_seconds=60,
+    )
+    assert rets == ()
+    assert missing == 1
+
+    # Invalid period_seconds
+    with pytest.raises(ValueError):
+        compute_equity_returns([], period_seconds=True)  # type: ignore[arg-type]
+
+
+def test_exact_timestamp_microsecond_arithmetic() -> None:
+    from app.analytics.research_metrics import _timedelta_to_exact_decimal_seconds
+
+    t0 = _ts(0)
+    t1 = t0 + timedelta(seconds=10, microseconds=1)
+    assert _timedelta_to_exact_decimal_seconds(t1 - t0) == Decimal("10.000001")
+
+    marks = {("binance", "BTC/USDT"): (Decimal("50000"), t0)}
+    # Age is 10.000001s > max_age 10s => stale (exact, no float rounding)
+    res = compute_quote_equivalent_exposure(
+        {("binance", "BTC"): Decimal("1")},
+        venue_marks=marks,
+        quote_currency="USDT",
+        at_ts=t1,
+        max_age_seconds=Decimal("10"),
+    )
+    assert res.status == "unavailable"
+    assert res.warning == "STALE_VENUE_MARK:binance:BTC/USDT"
+
+
+def test_walk_forward_strict_input_validation() -> None:
+    valid = {
+        "window_index": 0,
+        "in_sample_return_percent": Decimal("2"),
+        "out_of_sample_return_percent": Decimal("1"),
+        "train_duration_seconds": 1800,
+        "test_duration_seconds": 1800,
+        "oos_trade_count": 5,
+    }
+
+    bad_cases = [
+        {**valid, "window_index": True},
+        {**valid, "window_index": 1.0},
+        {**valid, "window_index": -1},
+        {**valid, "train_duration_seconds": False},
+        {**valid, "train_duration_seconds": 1800.5},
+        {**valid, "train_duration_seconds": -10},
+        {**valid, "test_duration_seconds": 1800.0},
+        {**valid, "oos_trade_count": True},
+        {**valid, "oos_trade_count": -1},
+        {**valid, "sufficient_sample": 1},
+        {**valid, "sufficient_sample": "true"},
+        {**valid, "in_sample_return_percent": 1.5},
+        {k: v for k, v in valid.items() if k != "oos_trade_count"},
+        {k: v for k, v in valid.items() if k != "in_sample_return_percent"},
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ValueError):
+            compute_walk_forward_robustness(mode="rolling", windows=[bad])
