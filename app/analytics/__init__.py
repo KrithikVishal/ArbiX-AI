@@ -82,6 +82,11 @@ from app.analytics.research_models import (
     WindowDegradationSummary,
     canonical_payload_sha256,
 )
+from app.analytics.research_renderer import (
+    ResearchRenderer,
+    render_research_json,
+    render_research_markdown,
+)
 from app.analytics.research_service import ResearchAnalyticsService
 from app.analytics.service import AnalyticsService
 
@@ -126,6 +131,7 @@ __all__ = [
     "ResearchAnalyticsService",
     "ResearchExecutionSummary",
     "ResearchPerformanceSummary",
+    "ResearchRenderer",
     "ResearchReport",
     "ReservationReconciliationEntry",
     "RiskAdjustedRatioSummary",
@@ -158,4 +164,6 @@ __all__ = [
     "compute_turnover",
     "compute_unfilled_quantity",
     "compute_walk_forward_robustness",
+    "render_research_json",
+    "render_research_markdown",
 ]
