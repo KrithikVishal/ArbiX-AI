@@ -40,3 +40,34 @@ def format_amount(value: Decimal, currency: str) -> str:
     if not ccy:
         raise ValueError("Currency label cannot be empty.")
     return f"{format_decimal(value)} {ccy}"
+
+
+def format_percent(fraction: Decimal | None) -> str:
+    """Format a ``Decimal`` fraction in ``[0, 1]`` as an exact percentage, or ``Unavailable``."""
+    if fraction is None:
+        return "Unavailable"
+    if not isinstance(fraction, Decimal):
+        raise TypeError(f"Expected Decimal or None, got {type(fraction).__name__}.")
+    if not fraction.is_finite():
+        raise ValueError(f"Cannot format non-finite Decimal: {fraction!r}.")
+    return f"{format_decimal(fraction * Decimal('100'))}%"
+
+
+def format_seconds(seconds: Decimal | None) -> str:
+    """Format elapsed seconds as an exact ``Decimal`` string, or ``Unavailable``."""
+    if seconds is None:
+        return "Unavailable"
+    return f"{format_decimal(seconds)} s"
+
+
+def format_currency_map(
+    amounts: object,
+) -> tuple[tuple[str, str], ...]:
+    """Return sorted ``(CURRENCY, formatted_amount)`` pairs without combining currencies."""
+    if not amounts:
+        return ()
+    items = amounts.items()  # type: ignore[attr-defined]
+    return tuple(
+        (str(ccy).strip().upper(), format_amount(val, str(ccy)))
+        for ccy, val in sorted(items, key=lambda kv: str(kv[0]).strip().upper())
+    )
