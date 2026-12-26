@@ -6,7 +6,7 @@ python-dotenv>=1.0.0,<2.0.0
 # Exchange public market-data integration
 ccxt>=4.2.0,<5.0.0
 
-# Dashboard (planned for later milestone)
+# Read-only dashboard
 streamlit>=1.32.0,<2.0.0
 
 # Testing

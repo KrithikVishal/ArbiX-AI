@@ -22,9 +22,21 @@ data/*.db
 data/*.db-journal
 data/*.db-wal
 data/*.db-shm
+data/historical/
+data/replays/
 data/snapshots/*.json
 data/scans/*.json
+**/*.db
+**/*.db-journal
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite-journal
+**/*.sqlite-wal
+**/*.sqlite-shm
 logs/*.log
+*.log
 
 # IDE & OS
 .vscode/
