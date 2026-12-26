@@ -262,16 +262,16 @@ def test_get_peak_rss_kb_windows_api_and_failures(monkeypatch: pytest.MonkeyPatc
 
 
 def test_get_peak_rss_kb_unix_linux_and_darwin(monkeypatch: pytest.MonkeyPatch) -> None:
-    import resource
     import sys
     import types
     import scripts.benchmark_replay as bench_mod
 
-    monkeypatch.setattr(
-        resource,
-        "getrusage",
-        lambda _who: types.SimpleNamespace(ru_maxrss=1024 * 50),
+    fake_resource = types.SimpleNamespace(
+        RUSAGE_SELF=0,
+        getrusage=lambda _who: types.SimpleNamespace(ru_maxrss=1024 * 50),
     )
+    monkeypatch.setitem(sys.modules, "resource", fake_resource)
+
     monkeypatch.setattr(sys, "platform", "linux")
     assert bench_mod._get_peak_rss_kb() == 1024 * 50
 
