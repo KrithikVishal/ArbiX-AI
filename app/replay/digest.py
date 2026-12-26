@@ -86,7 +86,7 @@ def compute_financial_digest(
                     "exchange_id": o.exchange_id,
                     "symbol": o.symbol,
                     "side": o.side,
-                    "quantity": o.quantity,
+                    "requested_quantity": o.requested_quantity,
                     "status": o.status,
                 }
                 for o in ex.orders

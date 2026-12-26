@@ -351,3 +351,319 @@ def test_crash_recovery_boundaries_db_ahead_and_checkpoint_ahead(tmp_path: Path)
         replay_spec_id=cfg.to_replay_spec().replay_spec_id,
     )
     assert resumed.events_processed == uninterrupted.events_processed
+
+
+def _valid_constraints():
+    from app.strategies.opportunity import MarketConstraints
+
+    return MarketConstraints(
+        min_amount=Decimal("0.0001"),
+        min_cost=Decimal("5"),
+        amount_precision=Decimal("0.00001"),
+        amount_precision_mode="tick_size",
+        price_precision=Decimal("0.01"),
+        price_precision_mode="tick_size",
+    )
+
+
+def _fee_schedule() -> FeeSchedule:
+    return FeeSchedule(
+        exchange_taker_fees={
+            "binance": Decimal("0.001"),
+            "kraken": Decimal("0.001"),
+        }
+    )
+
+
+def test_backtest_preserves_fee_conversion_provenance_and_reconciles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ds_root = tmp_path / "historical"
+    replay_root = tmp_path / "replays"
+    t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=1)
+    events = [
+        _snap("binance", "BTC/USDT", t0, "59990", "60000", session_id="s1", capture_seq=1),
+        _snap("kraken", "BTC/USDT", t0, "61200", "61210", session_id="s1", capture_seq=2),
+        _snap("binance", "BTC/USDT", t1, "60500", "60510", session_id="s1", capture_seq=3),
+        _snap("kraken", "BTC/USDT", t1, "60505", "60515", session_id="s1", capture_seq=4),
+    ]
+    manifest_sha = _write_ds(ds_root, "ds_fee_prov", events)
+
+    orig_eval = CrossExchangeArbitrageEngine.evaluate_direction
+    constraints = _valid_constraints()
+    avail = {
+        "binance": {"USDT": Decimal("5000"), "BTC": Decimal("0")},
+        "kraken": {"USDT": Decimal("5000"), "BTC": Decimal("0.5")},
+    }
+
+    def _eval_with_rules(self, **kwargs):
+        kwargs.setdefault("buy_constraints", constraints)
+        kwargs.setdefault("sell_constraints", constraints)
+        kwargs.setdefault("available_balances", avail)
+        return orig_eval(self, **kwargs)
+
+    monkeypatch.setattr(CrossExchangeArbitrageEngine, "evaluate_direction", _eval_with_rules)
+
+    cfg = BacktestConfig(
+        dataset_id="ds_fee_prov",
+        dataset_manifest_sha256=manifest_sha,
+        exchanges=("binance", "kraken"),
+        symbols=("BTC/USDT",),
+        start_utc=t0,
+        end_utc=t1,
+        initial_balances=avail,
+        trade_quote_amount=Decimal("600"),
+        min_profit_percent=Decimal("0.30"),
+        sync=SyncConfig(max_book_age_seconds=Decimal("5"), max_venue_skew_ms=1000),
+        risk_policy=_policy(),
+        paper_config=PaperTradingConfig(enabled=True, starting_balance=Decimal("10000"), max_order_book_age_seconds=10),
+        fixed_fee_rate=Decimal("0.001"),
+    )
+    engine = BacktestEngine(
+        dataset_root=ds_root,
+        replay_root=replay_root,
+        fee_schedule=_fee_schedule(),
+    )
+    full = engine.run(cfg, run_id="fee_prov_full", portfolio_id="fee-prov-p")
+
+    assert full.executions_count >= 1
+    assert full.fee_conversion_records_truncated is False
+    assert full.fee_conversion_record_count == len(full.fee_conversion_records)
+    assert full.fee_conversion_record_count >= 2  # buy (BTC base fee) + sell (USDT quote fee)
+
+    reconciled_total = sum((r.fee_in_quote for r in full.fee_conversion_records), Decimal("0"))
+    assert reconciled_total == full.metrics.total_fees
+    sources = {(r.exchange_id, r.fee_currency, r.source) for r in full.fee_conversion_records}
+    assert ("binance", "BTC", "fill_execution_price") in sources
+    assert ("kraken", "USDT", "quote_currency") in sources
+    for rec in full.fee_conversion_records:
+        assert rec.execution_id
+        assert rec.fill_id
+        assert rec.conversion_price > Decimal("0")
+        assert rec.timestamp_utc.tzinfo is not None
+
+    # Bounded retention caps stored records without losing exact count or total_fees.
+    cfg_capped = cfg.model_copy(update={"max_fee_conversion_records": 1})
+    capped = engine.run(cfg_capped, run_id="fee_prov_capped", portfolio_id="fee-prov-p")
+    assert len(capped.fee_conversion_records) == 1
+    assert capped.fee_conversion_record_count == full.fee_conversion_record_count
+    assert capped.fee_conversion_records_truncated is True
+    assert capped.metrics.total_fees == full.metrics.total_fees
+
+
+def test_real_crash_between_db_commit_and_checkpoint_replace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.database.connection import DatabaseConnection
+    from app.database.persistence_service import PersistenceService
+    from app.replay.checkpoint import CheckpointManager
+
+    ds_root = tmp_path / "historical"
+    replay_root = tmp_path / "replays"
+    t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    events = [
+        _snap("binance", "BTC/USDT", t0, "59990", "60000", session_id="s1", capture_seq=1),
+        _snap("kraken", "BTC/USDT", t0, "61200", "61210", session_id="s1", capture_seq=2),
+        _snap("binance", "BTC/USDT", t0 + timedelta(seconds=1), "60500", "60510", session_id="s1", capture_seq=3),
+        _snap("kraken", "BTC/USDT", t0 + timedelta(seconds=1), "60505", "60515", session_id="s1", capture_seq=4),
+    ]
+    manifest_sha = _write_ds(ds_root, "ds_real_crash_1", events)
+    cfg = ReplayConfig(
+        dataset_id="ds_real_crash_1",
+        dataset_manifest_sha256=manifest_sha,
+        scope="cross_exchange",
+        exchanges=("binance", "kraken"),
+        symbols=("BTC/USDT",),
+        sync=SyncConfig(max_book_age_seconds=Decimal("5"), max_venue_skew_ms=1000),
+        limits=ReplayLimits(max_reorder_buffer_events=20, max_reorder_window_ms=0),
+    )
+    fees = _fee_schedule()
+    strategy = CrossExchangeArbitrageEngine(fees, min_profit_percent=Decimal("0.30"))
+    constraints = _valid_constraints()
+    avail = {
+        "binance": {"USDT": Decimal("5000"), "BTC": Decimal("0")},
+        "kraken": {"USDT": Decimal("5000"), "BTC": Decimal("0.5")},
+    }
+
+    def _gen(_env, _ms, _t):
+        from app.replay.engine import CandidateSpec
+
+        return [
+            CandidateSpec(
+                required_legs=(("binance", "BTC/USDT"), ("kraken", "BTC/USDT")),
+                recalculate=lambda books, now_ts: strategy.evaluate_direction(
+                    symbol="BTC/USDT",
+                    buy_exchange="binance",
+                    sell_exchange="kraken",
+                    buy_book=books.get(("binance", "BTC/USDT")),
+                    sell_book=books.get(("kraken", "BTC/USDT")),
+                    quote_amount=Decimal("600"),
+                    buy_constraints=constraints,
+                    sell_constraints=constraints,
+                    available_balances=avail,
+                    now=now_ts,
+                ),
+            )
+        ]
+
+    engine = ReplayEngine(
+        replay_config=cfg,
+        paper_config=PaperTradingConfig(enabled=True, starting_balance=Decimal("10000"), max_order_book_age_seconds=10),
+        risk_engine=RiskEngine(_policy()),
+        dataset_root=ds_root,
+        replay_root=replay_root,
+        initial_balances=avail,
+        portfolio_id="real-crash-1",
+        fee_schedule=fees,
+        fixed_fee_rate=Decimal("0.001"),
+    )
+
+    orig_save = CheckpointManager.save_atomic
+    saved_paths: list[Path] = []
+
+    def _fail_on_second(self, checkpoint, *, sequence: int) -> Path:
+        if sequence == 1:
+            p = orig_save(self, checkpoint, sequence=sequence)
+            saved_paths.append(p)
+            return p
+        # Crash happens AFTER the execution at event 2 has already committed to SQLite.
+        raise RuntimeError("SIMULATED_CRASH_BEFORE_CKPT_REPLACE")
+
+    monkeypatch.setattr(CheckpointManager, "save_atomic", _fail_on_second)
+    with pytest.raises(RuntimeError, match="SIMULATED_CRASH_BEFORE_CKPT_REPLACE"):
+        engine.run(run_id="real_crash_run_1", candidate_generator=_gen, checkpoint_every_events=1)
+
+    assert len(saved_paths) == 1
+    assert saved_paths[0].is_file()
+
+    # Confirm the execution really committed to SQLite before the checkpoint crash.
+    db_path = saved_paths[0].parent.parent / "replay.db"
+    _, committed_hist = PersistenceService(DatabaseConnection(db_path)).load_portfolio_snapshot("real-crash-1")
+    assert len(committed_hist) >= 1
+
+    # Resume against the intact earlier checkpoint must detect DB_AHEAD_OF_CHECKPOINT.
+    monkeypatch.setattr(CheckpointManager, "save_atomic", orig_save)
+    with pytest.raises(CheckpointIntegrityError, match="DB_AHEAD_OF_CHECKPOINT_OPERATOR_REQUIRED"):
+        engine.resume(
+            run_id="real_crash_run_1",
+            checkpoint_path=saved_paths[0],
+            candidate_generator=_gen,
+        )
+
+
+def test_real_crash_immediately_after_checkpoint_replace_resumes_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.database.connection import DatabaseConnection
+    from app.database.persistence_service import PersistenceService
+    from app.replay.checkpoint import CheckpointManager
+
+    ds_root = tmp_path / "historical"
+    replay_root = tmp_path / "replays"
+    t0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+    events = [
+        _snap("binance", "BTC/USDT", t0, "59990", "60000", session_id="s1", capture_seq=1),
+        _snap("kraken", "BTC/USDT", t0, "61200", "61210", session_id="s1", capture_seq=2),
+        _snap("binance", "BTC/USDT", t0 + timedelta(seconds=1), "60500", "60510", session_id="s1", capture_seq=3),
+        _snap("kraken", "BTC/USDT", t0 + timedelta(seconds=1), "60505", "60515", session_id="s1", capture_seq=4),
+    ]
+    manifest_sha = _write_ds(ds_root, "ds_real_crash_2", events)
+    cfg = ReplayConfig(
+        dataset_id="ds_real_crash_2",
+        dataset_manifest_sha256=manifest_sha,
+        scope="cross_exchange",
+        exchanges=("binance", "kraken"),
+        symbols=("BTC/USDT",),
+        sync=SyncConfig(max_book_age_seconds=Decimal("5"), max_venue_skew_ms=1000),
+        limits=ReplayLimits(max_reorder_buffer_events=20, max_reorder_window_ms=0),
+    )
+    fees = _fee_schedule()
+    strategy = CrossExchangeArbitrageEngine(fees, min_profit_percent=Decimal("0.30"))
+    constraints = _valid_constraints()
+    avail = {
+        "binance": {"USDT": Decimal("5000"), "BTC": Decimal("0")},
+        "kraken": {"USDT": Decimal("5000"), "BTC": Decimal("0.5")},
+    }
+
+    def _gen(_env, _ms, _t):
+        from app.replay.engine import CandidateSpec
+
+        return [
+            CandidateSpec(
+                required_legs=(("binance", "BTC/USDT"), ("kraken", "BTC/USDT")),
+                recalculate=lambda books, now_ts: strategy.evaluate_direction(
+                    symbol="BTC/USDT",
+                    buy_exchange="binance",
+                    sell_exchange="kraken",
+                    buy_book=books.get(("binance", "BTC/USDT")),
+                    sell_book=books.get(("kraken", "BTC/USDT")),
+                    quote_amount=Decimal("600"),
+                    buy_constraints=constraints,
+                    sell_constraints=constraints,
+                    available_balances=avail,
+                    now=now_ts,
+                ),
+            )
+        ]
+
+    engine = ReplayEngine(
+        replay_config=cfg,
+        paper_config=PaperTradingConfig(enabled=True, starting_balance=Decimal("10000"), max_order_book_age_seconds=10),
+        risk_engine=RiskEngine(_policy()),
+        dataset_root=ds_root,
+        replay_root=replay_root,
+        initial_balances=avail,
+        portfolio_id="real-crash-2",
+        fee_schedule=fees,
+        fixed_fee_rate=Decimal("0.001"),
+    )
+
+    uninterrupted = engine.run(run_id="real_crash_2_full", candidate_generator=_gen)
+    assert uninterrupted.executions_persisted >= 1
+
+    orig_save = CheckpointManager.save_atomic
+    replaced_paths: list[Path] = []
+
+    def _crash_after_replace(self, checkpoint, *, sequence: int) -> Path:
+        p = orig_save(self, checkpoint, sequence=sequence)
+        replaced_paths.append(p)
+        if sequence == 2:
+            # Crash immediately AFTER atomic os.replace() succeeded.
+            raise RuntimeError("SIMULATED_CRASH_AFTER_CKPT_REPLACE")
+        return p
+
+    monkeypatch.setattr(CheckpointManager, "save_atomic", _crash_after_replace)
+    with pytest.raises(RuntimeError, match="SIMULATED_CRASH_AFTER_CKPT_REPLACE"):
+        engine.run(run_id="real_crash_2_res", candidate_generator=_gen, checkpoint_every_events=1)
+
+    assert len(replaced_paths) == 2
+    assert replaced_paths[-1].is_file()
+
+    # Resume from the matching DB/checkpoint state must succeed without duplicating or skipping.
+    monkeypatch.setattr(CheckpointManager, "save_atomic", orig_save)
+    resumed = engine.resume(
+        run_id="real_crash_2_res",
+        checkpoint_path=replaced_paths[-1],
+        candidate_generator=_gen,
+    )
+    assert resumed.status == "completed"
+    assert resumed.events_processed == uninterrupted.events_processed
+    verify_determinism(
+        uninterrupted.financial_output_digest,
+        resumed.financial_output_digest,
+        replay_spec_id=cfg.to_replay_spec().replay_spec_id,
+    )
+
+    # Compare persisted execution counts, portfolio state, and reconciliation directly.
+    p_full = PersistenceService(DatabaseConnection(uninterrupted.db_path))
+    p_res = PersistenceService(DatabaseConnection(resumed.db_path))
+    ledger_full, hist_full = p_full.load_portfolio_snapshot("real-crash-2")
+    ledger_res, hist_res = p_res.load_portfolio_snapshot("real-crash-2")
+    assert len(hist_res) == len(hist_full) >= 1
+    assert ledger_res.reconcile().is_reconciled is True
+    assert ledger_full.reconcile().is_reconciled is True
+    assert ledger_res.snapshot().total_equity == ledger_full.snapshot().total_equity

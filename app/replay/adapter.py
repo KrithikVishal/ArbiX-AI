@@ -210,8 +210,11 @@ class ReplayExecutionAdapter:
             raise ReplayError(
                 "EXECUTION_NOT_AUTHORIZED: cannot execute an unapproved SyncDecision."
             )
-        opp_id = decision.evaluated_opportunity.opportunity.opportunity_id
         execution_id = f"{self._replay_spec_id[:16]}-exec-{self._next_execution_ordinal:08d}"
+        opp_id = (
+            getattr(decision.evaluated_opportunity.opportunity, "opportunity_id", None)
+            or f"{self._replay_spec_id[:16]}-opp-{self._next_execution_ordinal:08d}"
+        )
         request = PaperExecutionRequest(
             opportunity_id=opp_id,
             risk_decision=decision.evaluated_opportunity,

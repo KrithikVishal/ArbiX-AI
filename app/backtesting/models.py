@@ -15,6 +15,24 @@ from app.risk.policy import RiskPolicy
 from app.trading.config import PaperTradingConfig
 
 StrategyKind = Literal["cross_exchange"]
+DEFAULT_MAX_FEE_CONVERSION_RECORDS = 10_000
+
+
+class FeeConversionRecord(BaseModel):
+    """Auditable execution-time fee conversion provenance record."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    execution_id: str
+    fill_id: str
+    exchange_id: str
+    fee_currency: str
+    fee_amount: Decimal
+    conversion_pair: str | None = None
+    conversion_price: Decimal
+    fee_in_quote: Decimal
+    source: Literal["quote_currency", "fill_execution_price", "venue_mark_price"]
+    timestamp_utc: datetime
 
 
 class BacktestConfig(BaseModel):
@@ -42,6 +60,7 @@ class BacktestConfig(BaseModel):
     paper_config: PaperTradingConfig
     fixed_fee_rate: Decimal | None = Field(default=None, ge=Decimal("0"))
     fixed_adverse_slippage_percent: Decimal | None = Field(default=None, ge=Decimal("0"))
+    max_fee_conversion_records: int = Field(default=DEFAULT_MAX_FEE_CONVERSION_RECORDS, ge=0)
 
     @model_validator(mode="after")
     def validate_window(self) -> "BacktestConfig":
@@ -122,12 +141,17 @@ class BacktestResult(BaseModel):
     equity_curve: tuple[EquityPoint, ...]
     executions_count: int = Field(..., ge=0)
     financial_output_digest: str
+    fee_conversion_records: tuple[FeeConversionRecord, ...] = ()
+    fee_conversion_record_count: int = Field(default=0, ge=0)
+    fee_conversion_records_truncated: bool = False
 
 
 __all__ = [
+    "DEFAULT_MAX_FEE_CONVERSION_RECORDS",
     "BacktestConfig",
     "BacktestMetrics",
     "BacktestResult",
     "EquityPoint",
+    "FeeConversionRecord",
     "StrategyKind",
 ]

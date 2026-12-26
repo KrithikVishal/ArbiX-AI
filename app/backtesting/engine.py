@@ -32,7 +32,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from app.backtesting.metrics import compute_backtest_metrics
-from app.backtesting.models import BacktestConfig, BacktestResult, EquityPoint
+from app.backtesting.models import (
+    BacktestConfig,
+    BacktestResult,
+    EquityPoint,
+    FeeConversionRecord,
+)
 from app.data.models import OrderBookSnapshot
 from app.data.validator import MarketDataValidator
 from app.database.connection import DatabaseConnection
@@ -50,23 +55,6 @@ from app.trading.models import PaperFill
 from app.trading.portfolio import PortfolioState
 
 VenueMarkPrices = dict[tuple[str, str], tuple[Decimal, datetime]]
-
-
-class FeeConversionRecord(BaseModel):
-    """Auditable execution-time fee conversion provenance record."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    execution_id: str
-    fill_id: str
-    exchange_id: str
-    fee_currency: str
-    fee_amount: Decimal
-    conversion_pair: str | None = None
-    conversion_price: Decimal
-    fee_in_quote: Decimal
-    source: Literal["quote_currency", "fill_execution_price", "venue_mark_price"]
-    timestamp_utc: datetime
 
 
 def _mid_price_from_snapshot(
@@ -328,6 +316,9 @@ class BacktestEngine:
         peak_equity: Decimal = initial_equity or Decimal("0")
         total_fees = Decimal("0")
         recorded_exec_count = 0
+        fee_records: list[FeeConversionRecord] = []
+        fee_record_count = 0
+        fee_records_truncated = False
 
         if initial_equity is not None and config.start_utc is not None:
             curve.append(
@@ -386,6 +377,7 @@ class BacktestEngine:
             clock_now: datetime,
         ) -> None:
             nonlocal initial_equity, peak_equity, total_fees, recorded_exec_count
+            nonlocal fee_record_count, fee_records_truncated
             ex = env.event.exchange.lower()
             sym = env.event.symbol.upper()
             book = market_state.get_executable_book(
@@ -416,6 +408,11 @@ class BacktestEngine:
                     )
                     if rec is not None:
                         total_fees += rec.fee_in_quote
+                        fee_record_count += 1
+                        if len(fee_records) < config.max_fee_conversion_records:
+                            fee_records.append(rec)
+                        else:
+                            fee_records_truncated = True
                 recorded_exec_count += 1
 
             state = adapter.snapshot(now=clock_now)
@@ -543,6 +540,9 @@ class BacktestEngine:
             equity_curve=tuple(curve),
             executions_count=len(history),
             financial_output_digest=replay_result.financial_output_digest,
+            fee_conversion_records=tuple(fee_records),
+            fee_conversion_record_count=fee_record_count,
+            fee_conversion_records_truncated=fee_records_truncated,
         )
 
 
