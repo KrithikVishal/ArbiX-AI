@@ -13,8 +13,16 @@ Security precondition & residual TOCTOU limitation (architecture §9):
     untrusted user or process has write permission to ``replay_root`` or ``<run_dir>``.
 
     Complete isolation therefore requires running replay inside a **private workspace
-    owned by the current user (``uid == os.getuid()`` on POSIX) that untrusted users
-    or processes cannot modify**.
+    owned by the current user (``uid == os.getuid()`` on POSIX; current user SID with
+    a protected DACL restricted to current user, ``SYSTEM``, and ``Administrators`` on
+    Windows) that untrusted users or processes cannot modify**.
+
+    Windows-specific residual TOCTOU limitation:
+        On Windows, ``SetNamedSecurityInfoW`` and ``GetNamedSecurityInfoW`` operate by
+        path rather than an already-open directory handle, and ``os.O_NOFOLLOW`` is
+        unavailable. A brief window exists between directory creation (``os.mkdir``)
+        and applying the protected DACL. Running inside a private parent directory
+        mitigates this window.
 """
 
 from __future__ import annotations
@@ -27,6 +35,13 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
+from app.historical.fs_security import (
+    IS_WINDOWS,
+    create_private_dir,
+    is_reparse_or_symlink,
+    is_stat_reparse_or_symlink,
+    windows_verify_owner_and_private_dacl,
+)
 from app.historical.models import validate_dataset_id
 from app.historical.validation import parse_strict_historical_json
 from app.replay.config import REPLAY_WORKSPACE_KIND, RunManifest
@@ -90,32 +105,39 @@ def _check_dir_ownership_and_mode(path: Path) -> os.stat_result:
         raise ReplayIsolationError(
             f"DIRECTORY_STAT_FAILED: cannot stat '{path}' ({exc})."
         ) from exc
-    if stat.S_ISLNK(st.st_mode):
+    if is_stat_reparse_or_symlink(st):
         raise ReplayIsolationError(
-            f"SYMLINK_REJECTED: directory '{path}' cannot be a symlink."
+            f"SYMLINK_REJECTED: directory '{path}' cannot be a symlink or reparse point."
         )
     if not stat.S_ISDIR(st.st_mode):
         raise ReplayIsolationError(
             f"NOT_A_DIRECTORY: path '{path}' is not a directory."
         )
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-        raise ReplayIsolationError(
-            f"UNOWNED_DIRECTORY: '{path}' is owned by uid {st.st_uid}, "
-            f"expected current uid {os.getuid()}."
+    if IS_WINDOWS:
+        # Windows reports POSIX st_mode as 0o777 for normal directories; verify the
+        # real NTFS owner SID and DACL instead of interpreting POSIX permission bits.
+        windows_verify_owner_and_private_dacl(
+            path, is_dir=True, error_cls=ReplayIsolationError
         )
-    if st.st_mode & 0o022 != 0:
-        raise ReplayIsolationError(
-            f"INSECURE_DIRECTORY_PERMISSIONS: '{path}' has mode "
-            f"{oct(stat.S_IMODE(st.st_mode))}; group/world-writable directories are rejected."
-        )
+    else:
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ReplayIsolationError(
+                f"UNOWNED_DIRECTORY: '{path}' is owned by uid {st.st_uid}, "
+                f"expected current uid {os.getuid()}."
+            )
+        if st.st_mode & 0o022 != 0:
+            raise ReplayIsolationError(
+                f"INSECURE_DIRECTORY_PERMISSIONS: '{path}' has mode "
+                f"{oct(stat.S_IMODE(st.st_mode))}; group/world-writable directories are rejected."
+            )
     return st
 
 
 def _check_no_symlinks_to(base_dir: Path, target: Path) -> None:
-    """Reject symlinks on ``base_dir`` and every component beneath it up to ``target``."""
-    if base_dir.exists() and base_dir.is_symlink():
+    """Reject symlinks/reparse points on ``base_dir`` and every component up to ``target``."""
+    if is_reparse_or_symlink(base_dir):
         raise ReplayIsolationError(
-            f"SYMLINK_REJECTED: root directory '{base_dir}' cannot be a symlink."
+            f"SYMLINK_REJECTED: root directory '{base_dir}' cannot be a symlink or reparse point."
         )
     try:
         rel = target.relative_to(base_dir)
@@ -127,9 +149,9 @@ def _check_no_symlinks_to(base_dir: Path, target: Path) -> None:
     current = base_dir
     for part in rel.parts:
         current = current / part
-        if current.is_symlink():
+        if is_reparse_or_symlink(current):
             raise ReplayIsolationError(
-                f"SYMLINK_REJECTED: path component '{current}' cannot be a symlink."
+                f"SYMLINK_REJECTED: path component '{current}' cannot be a symlink or reparse point."
             )
 
 
@@ -145,9 +167,9 @@ def _check_containment(base_dir: Path, candidate: Path) -> None:
 
 
 def _check_file_safety(path: Path, protected_paths: Sequence[Path]) -> None:
-    if path.is_symlink():
+    if is_reparse_or_symlink(path):
         raise ReplayIsolationError(
-            f"SYMLINK_REJECTED: target file '{path}' cannot be a symlink."
+            f"SYMLINK_REJECTED: target file '{path}' cannot be a symlink or reparse point."
         )
     if not path.exists():
         resolved = path.resolve(strict=False)
@@ -163,7 +185,11 @@ def _check_file_safety(path: Path, protected_paths: Sequence[Path]) -> None:
         raise ReplayIsolationError(
             f"HARD_LINK_REJECTED: target file '{path}' has link count {st.st_nlink} (> 1)."
         )
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+    if IS_WINDOWS:
+        windows_verify_owner_and_private_dacl(
+            path, is_dir=False, error_cls=ReplayIsolationError
+        )
+    elif hasattr(os, "getuid") and st.st_uid != os.getuid():
         raise ReplayIsolationError(
             f"UNOWNED_FILE: '{path}' is owned by uid {st.st_uid}, expected {os.getuid()}."
         )
@@ -243,6 +269,10 @@ def _write_manifest_exclusive(manifest_path: Path, manifest: RunManifest) -> Non
 
 
 def _read_manifest_nofollow(manifest_path: Path) -> RunManifest:
+    if is_reparse_or_symlink(manifest_path):
+        raise ReplayIsolationError(
+            f"SYMLINK_REJECTED: manifest '{manifest_path}' cannot be a symlink or reparse point."
+        )
     if not manifest_path.exists():
         raise ReplayIsolationError(
             f"UNOWNED_WORKSPACE: missing required ownership manifest at '{manifest_path}'."
@@ -262,7 +292,11 @@ def _read_manifest_nofollow(manifest_path: Path) -> RunManifest:
             raise ReplayIsolationError(
                 f"HARD_LINK_REJECTED: manifest '{manifest_path}' has link count {st.st_nlink}."
             )
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        if IS_WINDOWS:
+            windows_verify_owner_and_private_dacl(
+                manifest_path, is_dir=False, error_cls=ReplayIsolationError
+            )
+        elif hasattr(os, "getuid") and st.st_uid != os.getuid():
             raise ReplayIsolationError(
                 f"UNOWNED_FILE: manifest '{manifest_path}' is owned by uid {st.st_uid}."
             )
@@ -308,40 +342,38 @@ class ReplayWorkspace:
         historical_root: str | Path | None = None,
         manifest: RunManifest | None = None,
     ) -> WorkspacePaths:
-        """Create an exclusive ``0o700`` replay run workspace and verify isolation."""
+        """Create an exclusive private replay run workspace and verify isolation."""
         clean_spec_id = _check_identifier(replay_spec_id, "replay_spec_id")
         clean_run_id = _check_identifier(run_id, "run_id")
 
         root = Path(replay_root)
-        if root.is_symlink():
+        if is_reparse_or_symlink(root):
             raise ReplayIsolationError(
-                f"SYMLINK_REJECTED: replay_root '{root}' cannot be a symlink."
+                f"SYMLINK_REJECTED: replay_root '{root}' cannot be a symlink or reparse point."
             )
-        if not root.exists():
-            root.mkdir(parents=True, mode=0o700, exist_ok=True)
-            # Explicitly tighten mode regardless of umask.
-            os.chmod(root, 0o700)
-        _check_dir_ownership_and_mode(root)
 
         spec_dir = root / clean_spec_id
+        run_dir = spec_dir / clean_run_id
+        expanded_protected = expand_protected_db_paths(protected_db_paths)
+        hist_path = Path(historical_root) if historical_root is not None else None
+        # Validate historical overlap BEFORE creating any directories under replay_root.
+        _check_no_historical_overlap(run_dir, hist_path)
+
+        if not root.exists():
+            create_private_dir(root, parents=True, exist_ok=True)
+        _check_dir_ownership_and_mode(root)
+
         _check_no_symlinks_to(root, spec_dir)
         _check_containment(root, spec_dir)
         if not spec_dir.exists():
-            os.mkdir(spec_dir, mode=0o700)
-            os.chmod(spec_dir, 0o700)
+            create_private_dir(spec_dir)
         _check_dir_ownership_and_mode(spec_dir)
 
-        run_dir = spec_dir / clean_run_id
         _check_no_symlinks_to(root, run_dir)
         _check_containment(root, run_dir)
 
-        expanded_protected = expand_protected_db_paths(protected_db_paths)
-        hist_path = Path(historical_root) if historical_root is not None else None
-        _check_no_historical_overlap(run_dir, hist_path)
-
         try:
-            os.mkdir(run_dir, mode=0o700)
-            os.chmod(run_dir, 0o700)
+            create_private_dir(run_dir)
         except FileExistsError as exc:
             raise ReplayIsolationError(
                 f"RUN_DIRECTORY_EXISTS: replay run directory '{run_dir}' already exists."
@@ -349,8 +381,7 @@ class ReplayWorkspace:
 
         run_stat = _check_dir_ownership_and_mode(run_dir)
         checkpoints_dir = run_dir / "checkpoints"
-        os.mkdir(checkpoints_dir, mode=0o700)
-        os.chmod(checkpoints_dir, 0o700)
+        create_private_dir(checkpoints_dir)
 
         manifest_path = run_dir / "run_manifest.json"
         db_path = run_dir / "replay.db"

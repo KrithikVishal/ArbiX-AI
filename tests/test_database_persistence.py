@@ -632,7 +632,8 @@ class TestMilestone631Blockers:
     def test_recovery_rejects_deep_corruption(
         self, tmp_path: Path, corrupt_sql: str, expected_match: str
     ) -> None:
-        db_path = tmp_path / f"corrupt_{expected_match}.db"
+        safe_name = expected_match.replace("|", "_")
+        db_path = tmp_path / f"corrupt_{safe_name}.db"
         ts = _now()
         self._seed_executed_db(db_path, ts)
         with DatabaseConnection(db_path) as db:

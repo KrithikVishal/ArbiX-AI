@@ -437,42 +437,43 @@ class ReplayEngine:
             historical_root=self._dataset_root,
         )
 
-        persistence = PersistenceService(DatabaseConnection(paths.db_path))
-        created_at = start_utc or verified_manifest.start_timestamp_utc
-        adapter = ReplayExecutionAdapter.start_new(
-            replay_spec_id=self._spec.replay_spec_id,
-            config=self._paper_config,
-            persistence=persistence,
-            portfolio_id=self._portfolio_id,
-            initial_balances=self._initial_balances,
-            created_at=created_at,
-            fee_schedule=self._fee_schedule,
-            fixed_fee_rate=self._fixed_fee_rate,
-            fixed_adverse_slippage_percent=self._fixed_adverse_slippage_percent,
-        )
-        clock = SimulationClock()
-        market_state = MarketStateReconstructor(
-            availability_mode=self._config.availability_mode,
-            l2_gap_policy=self._config.l2_gap_policy,
-            max_active_symbols=self._config.limits.max_active_symbols,
-            max_resync_records=self._max_resync_records,
-        )
-        return self._run_loop(
-            run_id=run_id,
-            paths=paths,
-            source=source,
-            manifest_sha256=verified_manifest.manifest_sha256,
-            adapter=adapter,
-            clock=clock,
-            market_state=market_state,
-            candidate_generator=candidate_generator,
-            created_at=created_at,
-            start_utc=start_utc,
-            end_utc=end_utc,
-            checkpoint_every_events=checkpoint_every_events,
-            pause_after_events=pause_after_events,
-            on_event=on_event,
-        )
+        with DatabaseConnection(paths.db_path) as db:
+            persistence = PersistenceService(db)
+            created_at = start_utc or verified_manifest.start_timestamp_utc
+            adapter = ReplayExecutionAdapter.start_new(
+                replay_spec_id=self._spec.replay_spec_id,
+                config=self._paper_config,
+                persistence=persistence,
+                portfolio_id=self._portfolio_id,
+                initial_balances=self._initial_balances,
+                created_at=created_at,
+                fee_schedule=self._fee_schedule,
+                fixed_fee_rate=self._fixed_fee_rate,
+                fixed_adverse_slippage_percent=self._fixed_adverse_slippage_percent,
+            )
+            clock = SimulationClock()
+            market_state = MarketStateReconstructor(
+                availability_mode=self._config.availability_mode,
+                l2_gap_policy=self._config.l2_gap_policy,
+                max_active_symbols=self._config.limits.max_active_symbols,
+                max_resync_records=self._max_resync_records,
+            )
+            return self._run_loop(
+                run_id=run_id,
+                paths=paths,
+                source=source,
+                manifest_sha256=verified_manifest.manifest_sha256,
+                adapter=adapter,
+                clock=clock,
+                market_state=market_state,
+                candidate_generator=candidate_generator,
+                created_at=created_at,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                checkpoint_every_events=checkpoint_every_events,
+                pause_after_events=pause_after_events,
+                on_event=on_event,
+            )
 
     def resume(
         self,
@@ -503,75 +504,76 @@ class ReplayEngine:
         )
 
         # Recover DB first via PersistentPaperTradingSession.recover()
-        persistence = PersistenceService(DatabaseConnection(paths.db_path))
-        adapter = ReplayExecutionAdapter.recover(
-            replay_spec_id=self._spec.replay_spec_id,
-            config=self._paper_config,
-            persistence=persistence,
-            portfolio_id=self._portfolio_id,
-            next_execution_ordinal=1,
-            fee_schedule=self._fee_schedule,
-            fixed_fee_rate=self._fixed_fee_rate,
-            fixed_adverse_slippage_percent=self._fixed_adverse_slippage_percent,
-        )
-        recovered_state_digest = compute_portfolio_state_digest(adapter.export_portfolio_state())
+        with DatabaseConnection(paths.db_path) as db:
+            persistence = PersistenceService(db)
+            adapter = ReplayExecutionAdapter.recover(
+                replay_spec_id=self._spec.replay_spec_id,
+                config=self._paper_config,
+                persistence=persistence,
+                portfolio_id=self._portfolio_id,
+                next_execution_ordinal=1,
+                fee_schedule=self._fee_schedule,
+                fixed_fee_rate=self._fixed_fee_rate,
+                fixed_adverse_slippage_percent=self._fixed_adverse_slippage_percent,
+            )
+            recovered_state_digest = compute_portfolio_state_digest(adapter.export_portfolio_state())
 
-        ckpt_mgr = CheckpointManager(
-            paths.checkpoints_dir,
-            max_checkpoint_bytes=self._config.limits.max_checkpoint_bytes,
-        )
-        ckpt: ReplayCheckpoint = ckpt_mgr.load_and_verify(
-            checkpoint_path,
-            expected_spec=self._spec,
-            recovered_entry_seq=adapter.current_entry_seq(),
-            recovered_last_execution_id=adapter.last_execution_id(),
-            recovered_execution_count=len(adapter.execution_history),
-            recovered_portfolio_state_digest=recovered_state_digest,
-        )
+            ckpt_mgr = CheckpointManager(
+                paths.checkpoints_dir,
+                max_checkpoint_bytes=self._config.limits.max_checkpoint_bytes,
+            )
+            ckpt: ReplayCheckpoint = ckpt_mgr.load_and_verify(
+                checkpoint_path,
+                expected_spec=self._spec,
+                recovered_entry_seq=adapter.current_entry_seq(),
+                recovered_last_execution_id=adapter.last_execution_id(),
+                recovered_execution_count=len(adapter.execution_history),
+                recovered_portfolio_state_digest=recovered_state_digest,
+            )
 
-        # Restore verified runtime state.
-        adapter._next_execution_ordinal = ckpt.next_execution_ordinal
-        adapter.restore_liquidity_consumption(ckpt.consumed_liquidity)
-        clock = SimulationClock(initial_time=ckpt.clock_now_utc)
-        market_state = MarketStateReconstructor(
-            availability_mode=self._config.availability_mode,
-            l2_gap_policy=self._config.l2_gap_policy,
-            max_active_symbols=self._config.limits.max_active_symbols,
-            max_resync_records=self._max_resync_records,
-        )
-        market_state.restore_state(ckpt.market_state_snapshot)
+            # Restore verified runtime state.
+            adapter._next_execution_ordinal = ckpt.next_execution_ordinal
+            adapter.restore_liquidity_consumption(ckpt.consumed_liquidity)
+            clock = SimulationClock(initial_time=ckpt.clock_now_utc)
+            market_state = MarketStateReconstructor(
+                availability_mode=self._config.availability_mode,
+                l2_gap_policy=self._config.l2_gap_policy,
+                max_active_symbols=self._config.limits.max_active_symbols,
+                max_resync_records=self._max_resync_records,
+            )
+            market_state.restore_state(ckpt.market_state_snapshot)
 
-        # Determine checkpoint sequence number from filename if present.
-        ckpt_stem = Path(checkpoint_path).stem
-        ckpt_seq = 0
-        if ckpt_stem.startswith("ckpt_"):
-            try:
-                ckpt_seq = int(ckpt_stem[5:])
-            except ValueError:
-                ckpt_seq = 0
+            # Determine checkpoint sequence number from filename if present.
+            ckpt_stem = Path(checkpoint_path).stem
+            ckpt_seq = 0
+            if ckpt_stem.startswith("ckpt_"):
+                try:
+                    ckpt_seq = int(ckpt_stem[5:])
+                except ValueError:
+                    ckpt_seq = 0
 
-        created_at = start_utc or verified_manifest.start_timestamp_utc
-        return self._run_loop(
-            run_id=run_id,
-            paths=paths,
-            source=source,
-            manifest_sha256=verified_manifest.manifest_sha256,
-            adapter=adapter,
-            clock=clock,
-            market_state=market_state,
-            candidate_generator=candidate_generator,
-            created_at=created_at,
-            start_utc=start_utc,
-            end_utc=end_utc,
-            checkpoint_every_events=checkpoint_every_events,
-            pause_after_events=pause_after_events,
-            skip_events=ckpt.emitted_event_count,
-            expected_last_hash=ckpt.last_event_hash,
-            initial_checkpoint_sequence=ckpt_seq,
-            initial_ambiguity_count=ckpt.ambiguity_count,
-            initial_late_count=ckpt.late_dropped_events,
-            on_event=on_event,
-        )
+            created_at = start_utc or verified_manifest.start_timestamp_utc
+            return self._run_loop(
+                run_id=run_id,
+                paths=paths,
+                source=source,
+                manifest_sha256=verified_manifest.manifest_sha256,
+                adapter=adapter,
+                clock=clock,
+                market_state=market_state,
+                candidate_generator=candidate_generator,
+                created_at=created_at,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                checkpoint_every_events=checkpoint_every_events,
+                pause_after_events=pause_after_events,
+                skip_events=ckpt.emitted_event_count,
+                expected_last_hash=ckpt.last_event_hash,
+                initial_checkpoint_sequence=ckpt_seq,
+                initial_ambiguity_count=ckpt.ambiguity_count,
+                initial_late_count=ckpt.late_dropped_events,
+                on_event=on_event,
+            )
 
 
 __all__ = [

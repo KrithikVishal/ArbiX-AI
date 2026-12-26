@@ -148,12 +148,10 @@ def test_adversarial_dataset_ids_rejected(tmp_path: Path, bad_id: str) -> None:
         store.dataset_path(bad_id)
 
 
-def test_adversarial_manifest_paths_sibling_prefix_and_symlink_escapes(tmp_path: Path) -> None:
-    import os
-
+def test_adversarial_manifest_paths_and_json_size_limit(tmp_path: Path) -> None:
     src = _write_jsonl(tmp_path / "events.jsonl", _sample_records())
     root = tmp_path / "store"
-    manifest, _ = import_dataset(
+    import_dataset(
         [src],
         output_root=root,
         dataset_id="ds",
@@ -170,29 +168,7 @@ def test_adversarial_manifest_paths_sibling_prefix_and_symlink_escapes(tmp_path:
     with pytest.raises(DatasetIntegrityError, match="MANIFEST_SCHEMA_INVALID"):
         store.load_manifest("ds")
 
-    # 2. Sibling-prefix directory (/tmp/.../ds-evil) cannot be opened via symlink inside ds.
-    sibling = root / "ds-evil"
-    sibling.mkdir()
-    secret_part = sibling / "secret.jsonl.gz"
-    secret_part.write_bytes(b"secret")
-
-    # Restore valid manifest first.
-    man_path.write_text(json.dumps(manifest.model_dump(mode="json")), encoding="utf-8")
-
-    # 3. Replace real partition file with symlink -> rejected.
-    part_path = root / "ds" / manifest.partitions[0].relative_path
-    part_path.unlink()
-    os.symlink(secret_part, part_path)
-    with pytest.raises(DatasetIntegrityError, match="SYMLINK_REJECTED"):
-        store.verify_integrity("ds")
-
-    # 4. Symlinked dataset directory -> rejected.
-    link_ds = root / "ds-link"
-    os.symlink(sibling, link_ds)
-    with pytest.raises(DatasetIntegrityError, match="SYMLINK_REJECTED"):
-        store.load_manifest("ds-link")
-
-    # 5. Non-streaming .json array exceeding max_json_file_bytes rejected BEFORE parse.
+    # 2. Non-streaming .json array exceeding max_json_file_bytes rejected BEFORE parse.
     big_json = tmp_path / "array.json"
     big_json.write_text(json.dumps(_sample_records()), encoding="utf-8")
     with pytest.raises(DatasetLimitExceededError, match="JSON_FILE_TOO_LARGE"):
@@ -203,6 +179,77 @@ def test_adversarial_manifest_paths_sibling_prefix_and_symlink_escapes(tmp_path:
             fidelity_tier="orderbook_l2_snapshot",
             max_json_file_bytes=64,
         )
+
+
+def test_symlink_escapes_integration(tmp_path: Path) -> None:
+    import os
+
+    from app.historical.fs_security import can_create_symlink
+
+    if not can_create_symlink(tmp_path):
+        pytest.skip(
+            "Current OS account lacks symlink creation privilege "
+            "(e.g., Windows WinError 1314); covered by mocked metadata test "
+            "test_symlink_or_reparse_point_rejection_mocked."
+        )
+
+    src = _write_jsonl(tmp_path / "events.jsonl", _sample_records())
+    root = tmp_path / "store"
+    manifest, _ = import_dataset(
+        [src],
+        output_root=root,
+        dataset_id="ds",
+        fidelity_tier="orderbook_l2_snapshot",
+    )
+    store = HistoricalDatasetStore(root)
+
+    # Sibling-prefix directory cannot be opened via symlink inside ds.
+    sibling = root / "ds-evil"
+    sibling.mkdir()
+    secret_part = sibling / "secret.jsonl.gz"
+    secret_part.write_bytes(b"secret")
+
+    # Replace real partition file with symlink -> rejected.
+    part_path = root / "ds" / manifest.partitions[0].relative_path
+    part_path.unlink()
+    os.symlink(secret_part, part_path)
+    with pytest.raises(DatasetIntegrityError, match="SYMLINK_REJECTED"):
+        store.verify_integrity("ds")
+
+    # Symlinked dataset directory -> rejected.
+    link_ds = root / "ds-link"
+    os.symlink(sibling, link_ds)
+    with pytest.raises(DatasetIntegrityError, match="SYMLINK_REJECTED"):
+        store.load_manifest("ds-link")
+
+
+def test_symlink_or_reparse_point_rejection_mocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.historical.store as store_mod
+
+    src = _write_jsonl(tmp_path / "events.jsonl", _sample_records())
+    root = tmp_path / "store"
+    manifest, _ = import_dataset(
+        [src],
+        output_root=root,
+        dataset_id="ds-mock",
+        fidelity_tier="orderbook_l2_snapshot",
+    )
+    store = HistoricalDatasetStore(root)
+    part_rel = manifest.partitions[0].relative_path
+    flagged_part = root / "ds-mock" / part_rel
+
+    # Mock reparse-point/symlink detection on the partition file.
+    monkeypatch.setattr(store_mod, "is_reparse_or_symlink", lambda p: Path(p) == flagged_part)
+    with pytest.raises(DatasetIntegrityError, match="SYMLINK_REJECTED"):
+        store.verify_integrity("ds-mock")
+
+    # Mock reparse-point/symlink detection on the dataset directory itself.
+    ds_dir = root / "ds-mock"
+    monkeypatch.setattr(store_mod, "is_reparse_or_symlink", lambda p: Path(p) == ds_dir)
+    with pytest.raises(DatasetIntegrityError, match="SYMLINK_REJECTED"):
+        store.load_manifest("ds-mock")
 
 
 def test_symbol_encoding_is_collision_free_and_deterministic(tmp_path: Path) -> None:

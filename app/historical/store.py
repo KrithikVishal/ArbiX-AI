@@ -40,6 +40,7 @@ from app.historical.exceptions import (
     DatasetLimitExceededError,
     DatasetNotFoundError,
 )
+from app.historical.fs_security import create_private_dir, is_reparse_or_symlink
 from app.historical.models import (
     DEFAULT_MAX_ACTIVE_SYMBOLS,
     DEFAULT_MAX_EVENT_BYTES,
@@ -76,17 +77,17 @@ def sha256_file(path: Path) -> str:
 
 
 def _reject_symlink_components(base_dir: Path, relative_parts: tuple[str, ...]) -> Path:
-    """Walk ``relative_parts`` under ``base_dir``, rejecting any symlink component."""
-    if base_dir.is_symlink():
+    """Walk ``relative_parts`` under ``base_dir``, rejecting any symlink or reparse point."""
+    if is_reparse_or_symlink(base_dir):
         raise DatasetIntegrityError(
-            f"SYMLINK_REJECTED: directory '{base_dir}' cannot be a symlink."
+            f"SYMLINK_REJECTED: directory '{base_dir}' cannot be a symlink or reparse point."
         )
     current = base_dir
     for part in relative_parts:
         current = current / part
-        if current.is_symlink():
+        if is_reparse_or_symlink(current):
             raise DatasetIntegrityError(
-                f"SYMLINK_REJECTED: path component '{current}' cannot be a symlink."
+                f"SYMLINK_REJECTED: path component '{current}' cannot be a symlink or reparse point."
             )
     resolved_base = base_dir.resolve()
     resolved_target = current.resolve()
@@ -230,14 +231,14 @@ class HistoricalDatasetStore:
             clean_id = validate_dataset_id(dataset_id)
         except ValueError as exc:
             raise DatasetIntegrityError(f"INVALID_DATASET_ID: {exc}") from exc
-        if self.root_dir.exists() and self.root_dir.is_symlink():
+        if is_reparse_or_symlink(self.root_dir):
             raise DatasetIntegrityError(
-                f"SYMLINK_REJECTED: root directory '{self.root_dir}' cannot be a symlink."
+                f"SYMLINK_REJECTED: root directory '{self.root_dir}' cannot be a symlink or reparse point."
             )
         candidate = self.root_dir / clean_id
-        if candidate.is_symlink():
+        if is_reparse_or_symlink(candidate):
             raise DatasetIntegrityError(
-                f"SYMLINK_REJECTED: dataset directory '{candidate}' cannot be a symlink."
+                f"SYMLINK_REJECTED: dataset directory '{candidate}' cannot be a symlink or reparse point."
             )
         resolved_root = self.root_dir.resolve(strict=False)
         resolved_candidate = candidate.resolve(strict=False)
@@ -316,7 +317,7 @@ class HistoricalDatasetStore:
             )
         self.root_dir.mkdir(parents=True, exist_ok=True)
         try:
-            target_dir.mkdir(mode=0o700, exist_ok=False)
+            create_private_dir(target_dir)
         except FileExistsError as exc:
             raise DatasetIntegrityError(
                 f"DATASET_EXISTS: destination '{target_dir}' already exists."

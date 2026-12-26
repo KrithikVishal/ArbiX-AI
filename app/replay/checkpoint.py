@@ -27,6 +27,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.historical.fs_security import is_reparse_or_symlink
 from app.historical.models import AvailabilityMode, FidelityTier
 from app.historical.validation import parse_strict_historical_json
 from app.replay.config import (
@@ -154,8 +155,10 @@ class CheckpointManager:
         ckpt_path = Path(path)
         if not ckpt_path.exists() or not ckpt_path.is_file():
             raise CheckpointIntegrityError(f"CHECKPOINT_MISSING: '{ckpt_path}' not found.")
-        if ckpt_path.is_symlink():
-            raise CheckpointIntegrityError(f"SYMLINK_REJECTED: checkpoint '{ckpt_path}' is a symlink.")
+        if is_reparse_or_symlink(ckpt_path):
+            raise CheckpointIntegrityError(
+                f"SYMLINK_REJECTED: checkpoint '{ckpt_path}' is a symlink or reparse point."
+            )
         size = ckpt_path.stat().st_size
         if size > self._max_checkpoint_bytes:
             raise ReplayLimitExceededError(
