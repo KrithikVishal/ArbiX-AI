@@ -281,3 +281,92 @@ def test_partial_report_and_invalid_renderer_inputs() -> None:
         renderer.render_json("not-a-report")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         renderer.render_markdown({})  # type: ignore[arg-type]
+
+
+def test_markdown_escaping_neutralizes_links_images_and_table_injection() -> None:
+    from app.analytics.research_models import AnnotatedMetric, ResearchReport
+
+    bt, vr, _ = _build_full_fixtures()
+    svc = ResearchAnalyticsService()
+    link_payload = "[click](https://evil.example)"
+    img_payload = "![tracker](https://evil.example/px.png)"
+    html_payload = "<img src=x onerror=alert(1)>"
+    pipe_nl_payload = "a|b\nc\r\nd"
+    ref_link_payload = "[reflink][r1]"
+
+    base_report = svc.build_report(
+        backtest_result=bt,
+        validation_report=vr,
+        provenance=OperationalProvenance(
+            generated_at_utc=_ts(10),
+            source_db_path=f"/tmp/{link_payload}/replay.db",
+            engine_version=f"1.0 {img_payload} {pipe_nl_payload}",
+        ),
+    )
+
+    # Construct a valid report with adversarial strings in metric warning, source_refs,
+    # report warnings, and breakdown keys/values.
+    bad_metric = AnnotatedMetric(
+        value=Decimal("10"),
+        status="available",
+        unit="USDT",
+        formula_id="net_pnl_mark_to_market",
+        source_refs=(f"src:{link_payload}", f"img:{img_payload}"),
+        warning=f"warn {ref_link_payload} {html_payload} {pipe_nl_payload}",
+    )
+    new_perf = base_report.payload.performance_summary.model_copy(
+        update={"net_pnl_mark_to_market": bad_metric}
+    )
+    new_breakdowns = {
+        **dict(base_report.payload.breakdowns),
+        "expected_profit_by_execution": {
+            f"exec-{link_payload}": {
+                "evaluated_net_profit": Decimal("5"),
+                "currency": "USDT",
+                "basis": f"basis-{img_payload}",
+            }
+        },
+        "native_balances_by_venue": {
+            f"binance:{img_payload}": Decimal("100"),
+        },
+    }
+    new_payload = base_report.payload.model_copy(
+        update={
+            "performance_summary": new_perf,
+            "breakdowns": new_breakdowns,
+            "warnings": (
+                f"REPORT_WARN {link_payload}",
+                f"# ForgedHeading {img_payload} {pipe_nl_payload}",
+            ),
+        }
+    )
+    report = ResearchReport.build(payload=new_payload, provenance=base_report.provenance)
+    md = render_research_markdown(report)
+
+    # None of the raw active Markdown / HTML constructs appear unescaped
+    for forbidden in (
+        link_payload,
+        img_payload,
+        html_payload,
+        ref_link_payload,
+        "a|b\nc",
+        "\n# ForgedHeading",
+        "- # ForgedHeading",
+    ):
+        assert forbidden not in md
+
+    # Escaped literal representations ARE present and readable
+    assert "\\[click\\]\\(https://evil.example\\)" in md
+    assert "\\!\\[tracker\\]\\(https://evil.example/px.png\\)" in md
+    assert "\\[reflink\\]\\[r1\\]" in md
+    assert "&lt;img src=x onerror=alert\\(1\\)&gt;" in md
+    assert "a\\|b c d" in md
+    assert "\\# ForgedHeading" in md
+    # Ordinary readable identifiers remain untouched
+    assert "REPORT_WARN" in md
+    assert "net_pnl_mark_to_market" in md
+    assert report.report_sha256 in md
+    # JSON output preserves exact raw values and digest (escaping is Markdown-only)
+    parsed = json.loads(render_research_json(report))
+    assert parsed["report_sha256"] == report.report_sha256
+    assert link_payload in parsed["payload"]["performance_summary"]["net_pnl_mark_to_market"]["source_refs"][0]

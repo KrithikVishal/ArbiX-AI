@@ -33,7 +33,7 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def _escape_md_cell(value: object) -> str:
-    """Escape untrusted or free-form text so it cannot break Markdown tables."""
+    """Escape untrusted or free-form text so it remains literal in Markdown tables and lists."""
     text = "Unavailable" if value is None else str(value)
     text = _CONTROL_CHARS_RE.sub("", text)
     text = text.replace("\\", "\\\\")
@@ -41,6 +41,9 @@ def _escape_md_cell(value: object) -> str:
     text = text.replace("|", "\\|")
     text = text.replace("`", "\\`")
     text = text.replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("!", "\\!")
+    text = text.replace("[", "\\[").replace("]", "\\]")
+    text = text.replace("(", "\\(").replace(")", "\\)")
     if text.startswith("#"):
         text = "\\" + text
     return text
