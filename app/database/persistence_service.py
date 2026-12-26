@@ -347,11 +347,18 @@ class PersistenceService:
             )
 
     def load_portfolio(self, portfolio_id: str) -> PortfolioLedger:
-        """Restore and reconcile a persisted portfolio from SQLite.
+        """Restore and independently validate a persisted portfolio from SQLite.
 
-        Validates balances, positions, cost basis, active reservations, settled
-        fill IDs (including cross-checking against the ``fills`` table), initial
-        balances, and ledger sequence. Raises ``RecoveryError`` on any mismatch.
+        Validates:
+        - Exact ledger sequence continuity (no gaps, duplicates, or missing entries).
+        - Bidirectional consistency across ``fills``, ``portfolio_settled_fills``,
+          and per-fill ledger accounting entries.
+        - Independent reconstruction of every position (all 8 accounting fields)
+          by replaying persisted executions through ``PortfolioLedger.settle_execution``.
+        - ``initial_balances`` vs. ``initial_balance`` ledger entries.
+        - Full ``PortfolioLedger.reconcile()`` invariants.
+
+        Raises ``RecoveryError`` on any discrepancy; never silently repairs data.
         """
         conn = self._db.connect()
         data = self._portfolio_repo.load_portfolio_state(conn, portfolio_id)
@@ -359,21 +366,110 @@ class PersistenceService:
             raise RecoveryError(f"PORTFOLIO_NOT_FOUND: portfolio '{portfolio_id}' does not exist.")
         entries = self._ledger_repo.list_entries(conn, portfolio_id)
         settled_fill_ids: set[str] = data["settled_fill_ids"]  # type: ignore[assignment]
+        persisted_entry_seq = int(data["entry_seq"])  # type: ignore[arg-type]
 
-        # Cross-check settled_fill_ids against persisted fills table
-        persisted_fill_rows = conn.execute(
-            "SELECT fill_id FROM fills WHERE portfolio_id = ?;",
+        # 1) Exact ledger sequence continuity (seq_index, entry_seq, entry_id suffix)
+        raw_seq_rows = conn.execute(
+            """
+            SELECT entry_id, seq_index FROM ledger_entries
+            WHERE portfolio_id = ?
+            ORDER BY seq_index ASC, rowid ASC;
+            """,
             (portfolio_id,),
         ).fetchall()
-        persisted_fill_ids = {str(r["fill_id"]) for r in persisted_fill_rows}
-        orphan_settled = settled_fill_ids - persisted_fill_ids
+        seq_indices = [int(r["seq_index"]) for r in raw_seq_rows]
+        if len(seq_indices) != len(set(seq_indices)):
+            raise RecoveryError(
+                f"INVALID_ENTRY_SEQUENCE: duplicate seq_index detected in ledger_entries "
+                f"for portfolio '{portfolio_id}'."
+            )
+        expected_indices = list(range(len(raw_seq_rows)))
+        if seq_indices != expected_indices:
+            raise RecoveryError(
+                f"INVALID_ENTRY_SEQUENCE: non-contiguous seq_index values for portfolio "
+                f"'{portfolio_id}': expected {expected_indices}, got {seq_indices}."
+            )
+        if persisted_entry_seq != len(raw_seq_rows):
+            raise RecoveryError(
+                f"INVALID_ENTRY_SEQUENCE: portfolio '{portfolio_id}' entry_seq "
+                f"({persisted_entry_seq}) does not match persisted ledger entry count "
+                f"({len(raw_seq_rows)})."
+            )
+        entry_prefix = f"{portfolio_id}-entry-"
+        for expected_num, row in enumerate(raw_seq_rows, start=1):
+            eid = str(row["entry_id"])
+            if eid.startswith(entry_prefix):
+                suffix = eid[len(entry_prefix) :]
+                if not suffix.isdigit() or int(suffix) != expected_num:
+                    raise RecoveryError(
+                        f"INVALID_ENTRY_SEQUENCE: entry_id '{eid}' breaks sequence "
+                        f"continuity (expected '{entry_prefix}{expected_num}')."
+                    )
+
+        # 2) Exact bidirectional settled-fill & per-fill ledger accounting consistency
+        raw_fill_rows = conn.execute(
+            "SELECT fill_id, fee_amount FROM fills WHERE portfolio_id = ?;",
+            (portfolio_id,),
+        ).fetchall()
+        raw_fill_ids = {str(r["fill_id"]) for r in raw_fill_rows}
+
+        orphan_settled = settled_fill_ids - raw_fill_ids
         if orphan_settled:
             raise RecoveryError(
                 f"SETTLED_FILL_MISMATCH: portfolio '{portfolio_id}' lists settled fill_ids "
                 f"missing from fills table: {sorted(orphan_settled)}."
             )
+        unsettled_persisted = raw_fill_ids - settled_fill_ids
+        if unsettled_persisted:
+            raise RecoveryError(
+                f"SETTLED_FILL_MISMATCH: portfolio '{portfolio_id}' has persisted fills "
+                f"missing from portfolio_settled_fills: {sorted(unsettled_persisted)}."
+            )
 
-        # Cross-check initial_balances against initial_balance ledger entries
+        try:
+            persisted_executions = self._execution_repo.list_executions(conn, portfolio_id)
+        except Exception as exc:
+            raise RecoveryError(
+                f"Failed to load persisted executions for portfolio '{portfolio_id}': {exc}"
+            ) from exc
+        persisted_fills_by_id = {
+            fill.fill_id: fill
+            for execution in persisted_executions
+            for fill in execution.fills
+        }
+
+        debit_counts: dict[str, int] = {}
+        credit_counts: dict[str, int] = {}
+        fee_counts: dict[str, int] = {}
+        for entry in entries:
+            if entry.fill_id is None:
+                continue
+            if entry.entry_type == "trade_debit":
+                debit_counts[entry.fill_id] = debit_counts.get(entry.fill_id, 0) + 1
+            elif entry.entry_type == "trade_credit":
+                credit_counts[entry.fill_id] = credit_counts.get(entry.fill_id, 0) + 1
+            elif entry.entry_type == "fee":
+                fee_counts[entry.fill_id] = fee_counts.get(entry.fill_id, 0) + 1
+
+        for fill_id, fill in sorted(persisted_fills_by_id.items()):
+            if debit_counts.get(fill_id, 0) != 1:
+                raise RecoveryError(
+                    f"FILL_LEDGER_MISMATCH: fill '{fill_id}' expected exactly 1 trade_debit "
+                    f"entry, found {debit_counts.get(fill_id, 0)}."
+                )
+            if credit_counts.get(fill_id, 0) != 1:
+                raise RecoveryError(
+                    f"FILL_LEDGER_MISMATCH: fill '{fill_id}' expected exactly 1 trade_credit "
+                    f"entry, found {credit_counts.get(fill_id, 0)}."
+                )
+            expected_fee_entries = 1 if fill.fee_amount > 0 else 0
+            if fee_counts.get(fill_id, 0) != expected_fee_entries:
+                raise RecoveryError(
+                    f"FILL_LEDGER_MISMATCH: fill '{fill_id}' expected {expected_fee_entries} "
+                    f"fee entry(ies), found {fee_counts.get(fill_id, 0)}."
+                )
+
+        # 3) Cross-check initial_balances against initial_balance ledger entries
         initial_balances: dict[tuple[str, str], object] = data["initial_balances"]  # type: ignore[assignment]
         expected_init_nonzero = {
             k: v for k, v in initial_balances.items() if v != 0
@@ -389,6 +485,60 @@ class PersistenceService:
                 f"do not match initial_balance ledger entries."
             )
 
+        # 4) Independently reconstruct positions by replaying persisted executions
+        # through the exact same PortfolioLedger settlement convention.
+        init_by_exchange: dict[str, dict[str, object]] = {}
+        for (ex, ccy), amt in initial_balances.items():
+            init_by_exchange.setdefault(ex, {})[ccy] = amt
+
+        try:
+            replay_ledger = PortfolioLedger(
+                f"{portfolio_id}-replay",
+                init_by_exchange,
+                created_at=data["created_at"],  # type: ignore[arg-type]
+            )
+            for execution in persisted_executions:
+                replay_ledger.settle_execution(
+                    execution,
+                    timestamp=execution.completed_at or execution.started_at,
+                )
+        except ExecutionValidationError as exc:
+            raise RecoveryError(
+                f"POSITION_RECONSTRUCTION_MISMATCH: failed to replay persisted executions "
+                f"for portfolio '{portfolio_id}': {exc}"
+            ) from exc
+
+        replayed_positions = replay_ledger.export_internal_state()["positions"]  # type: ignore[assignment]
+        persisted_positions = data["positions"]  # type: ignore[assignment]
+        if set(persisted_positions.keys()) != set(replayed_positions.keys()):  # type: ignore[attr-defined]
+            raise RecoveryError(
+                f"POSITION_RECONSTRUCTION_MISMATCH: position keys mismatch for portfolio "
+                f"'{portfolio_id}': persisted={sorted(persisted_positions.keys())}, "  # type: ignore[attr-defined]
+                f"reconstructed={sorted(replayed_positions.keys())}."  # type: ignore[attr-defined]
+            )
+
+        position_fields = (
+            "quantity",
+            "gross_quantity_acquired",
+            "total_buy_fees_base",
+            "total_buy_fees_quote_equivalent",
+            "cost_basis",
+            "average_entry_price",
+            "untracked_sold_quantity",
+            "realized_pnl",
+        )
+        for key in sorted(persisted_positions.keys()):  # type: ignore[attr-defined]
+            p_pos = persisted_positions[key]  # type: ignore[index]
+            r_pos = replayed_positions[key]  # type: ignore[index]
+            for field_name in position_fields:
+                p_val = getattr(p_pos, field_name)
+                r_val = getattr(r_pos, field_name)
+                if p_val != r_val:
+                    raise RecoveryError(
+                        f"POSITION_RECONSTRUCTION_MISMATCH: {key[0]}:{key[1]} field "
+                        f"'{field_name}' persisted={p_val} != reconstructed={r_val}."
+                    )
+
         try:
             return PortfolioLedger.from_persisted_state(
                 portfolio_id=data["portfolio_id"],  # type: ignore[arg-type]
@@ -400,7 +550,7 @@ class PersistenceService:
                 reservations=data["reservations"],  # type: ignore[arg-type]
                 entries=entries,
                 settled_fill_ids=settled_fill_ids,
-                entry_seq=int(data["entry_seq"]),  # type: ignore[arg-type]
+                entry_seq=persisted_entry_seq,
                 require_reconciliation=True,
             )
         except ExecutionValidationError as exc:

@@ -601,11 +601,11 @@ class TestMilestone631Blockers:
         [
             (
                 "UPDATE portfolio_positions SET cost_basis = '9999' WHERE portfolio_id = 'p-rec-deep' AND exchange_id = 'binance';",
-                "POSITION_AVG_PRICE_MISMATCH",
+                "POSITION_RECONSTRUCTION_MISMATCH|POSITION_AVG_PRICE_MISMATCH",
             ),
             (
                 "UPDATE portfolio_positions SET realized_pnl = '123' WHERE portfolio_id = 'p-rec-deep' AND exchange_id = 'binance';",
-                "REALIZED_PNL_MISMATCH",
+                "POSITION_RECONSTRUCTION_MISMATCH|REALIZED_PNL_MISMATCH",
             ),
             (
                 "UPDATE portfolio_reservations SET amount = '1' WHERE portfolio_id = 'p-rec-deep' AND order_id = 'res-active-1';",
@@ -707,4 +707,215 @@ class TestMilestone631Blockers:
             assert recovered.export_internal_state()["balances"] == state_after_1["balances"]
             assert recovered.export_internal_state()["entry_seq"] == state_after_1["entry_seq"]
             assert recovered.reconcile(checked_at=ts).is_reconciled is True
+
+
+class TestMilestone632RecoveryIntegrity:
+    """Regression tests for Milestone 6.3.2 independent recovery integrity validation."""
+
+    def _seed_portfolio(self, db_path: Path, ts: datetime) -> str:
+        pid = "p-rec-632"
+        with DatabaseConnection(db_path) as db:
+            svc = PersistenceService(db)
+            svc.initialize()
+            ledger = PortfolioLedger(
+                pid,
+                {"binance": {"USDT": Decimal("2000")}, "kraken": {"BTC": Decimal("0.05")}},
+                created_at=ts,
+            )
+            svc.save_initial_portfolio(ledger)
+            svc.execute_and_persist(
+                config=_cfg(),
+                request=PaperExecutionRequest(
+                    opportunity_id="opp-632-1",
+                    risk_decision=_cross_eval(ts),
+                    requested_at=ts,
+                ),
+                live_ledger=ledger,
+                order_books=_books(ts),
+                execution_id="exec-632-1",
+                executed_at=ts,
+                fee_schedule=_fees(),
+            )
+        return pid
+
+    def test_rejects_proportional_position_quantity_and_cost_basis_corruption(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "prop_corrupt.db"
+        ts = _now()
+        pid = self._seed_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                row = tx.execute(
+                    "SELECT quantity, cost_basis FROM portfolio_positions "
+                    "WHERE portfolio_id = ? AND exchange_id = 'binance';",
+                    (pid,),
+                ).fetchone()
+                new_qty = str(Decimal(row["quantity"]) * Decimal("2"))
+                new_cost = str(Decimal(row["cost_basis"]) * Decimal("2"))
+                tx.execute(
+                    "UPDATE portfolio_positions SET quantity = ?, cost_basis = ? "
+                    "WHERE portfolio_id = ? AND exchange_id = 'binance';",
+                    (new_qty, new_cost, pid),
+                )
+            with pytest.raises(RecoveryError, match="POSITION_RECONSTRUCTION_MISMATCH"):
+                PersistenceService(db).load_portfolio(pid)
+
+    def test_rejects_corrupted_gross_acquired_and_buy_fees(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "buy_fee_corrupt.db"
+        ts = _now()
+        pid = self._seed_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                tx.execute(
+                    "UPDATE portfolio_positions SET gross_quantity_acquired = '999' "
+                    "WHERE portfolio_id = ? AND exchange_id = 'binance';",
+                    (pid,),
+                )
+            with pytest.raises(RecoveryError, match="POSITION_RECONSTRUCTION_MISMATCH"):
+                PersistenceService(db).load_portfolio(pid)
+
+        db_path2 = tmp_path / "buy_fee_corrupt2.db"
+        pid2 = self._seed_portfolio(db_path2, ts)
+        with DatabaseConnection(db_path2) as db:
+            with db.transaction() as tx:
+                tx.execute(
+                    "UPDATE portfolio_positions SET total_buy_fees_base = '0.5' "
+                    "WHERE portfolio_id = ? AND exchange_id = 'binance';",
+                    (pid2,),
+                )
+            with pytest.raises(RecoveryError, match="POSITION_RECONSTRUCTION_MISMATCH"):
+                PersistenceService(db).load_portfolio(pid2)
+
+    def test_rejects_corrupted_untracked_sold_quantity(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "untracked_corrupt.db"
+        ts = _now()
+        pid = self._seed_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                tx.execute(
+                    "UPDATE portfolio_positions SET untracked_sold_quantity = '123' "
+                    "WHERE portfolio_id = ? AND exchange_id = 'kraken';",
+                    (pid,),
+                )
+            with pytest.raises(RecoveryError, match="POSITION_RECONSTRUCTION_MISMATCH"):
+                PersistenceService(db).load_portfolio(pid)
+
+    def test_rejects_corrupted_realized_pnl_alone(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "rpnl_corrupt.db"
+        ts = _now()
+        pid = self._seed_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                tx.execute(
+                    "UPDATE portfolio_positions SET realized_pnl = '42' "
+                    "WHERE portfolio_id = ? AND exchange_id = 'binance';",
+                    (pid,),
+                )
+            with pytest.raises(RecoveryError, match="POSITION_RECONSTRUCTION_MISMATCH"):
+                PersistenceService(db).load_portfolio(pid)
+
+    def test_rejects_persisted_fill_missing_settled_record(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "unsettled_fill.db"
+        ts = _now()
+        pid = self._seed_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                order_row = tx.execute(
+                    "SELECT order_id, execution_id FROM orders WHERE portfolio_id = ? LIMIT 1;",
+                    (pid,),
+                ).fetchone()
+                tx.execute(
+                    """
+                    INSERT INTO fills (
+                        portfolio_id, fill_id, order_id, execution_id,
+                        exchange_id, symbol, side, filled_quantity, fill_price,
+                        fee_amount, fee_currency, filled_at
+                    ) VALUES (?, 'unsettled-fill-x', ?, ?, 'binance', 'BTC/USDT', 'buy',
+                              '0.001', '60000', '0.000001', 'BTC', ?);
+                    """,
+                    (pid, order_row["order_id"], order_row["execution_id"], datetime_to_utc_text(ts)),
+                )
+            with pytest.raises(RecoveryError, match="SETTLED_FILL_MISMATCH"):
+                PersistenceService(db).load_portfolio(pid)
+
+    def test_rejects_fill_missing_required_ledger_accounting_entries(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "missing_fill_entry.db"
+        ts = _now()
+        pid = self._seed_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                # Delete one trade_debit entry and re-number remaining seq_index + entry_seq
+                # so the sequence check passes and FILL_LEDGER_MISMATCH is explicitly hit.
+                target = tx.execute(
+                    "SELECT entry_id FROM ledger_entries WHERE portfolio_id = ? AND entry_type = 'trade_debit' LIMIT 1;",
+                    (pid,),
+                ).fetchone()
+                tx.execute("DELETE FROM ledger_entries WHERE entry_id = ?;", (target["entry_id"],))
+                remaining = tx.execute(
+                    "SELECT entry_id FROM ledger_entries WHERE portfolio_id = ? ORDER BY seq_index ASC;",
+                    (pid,),
+                ).fetchall()
+                for idx, r in enumerate(remaining):
+                    tx.execute(
+                        "UPDATE ledger_entries SET entry_id = ?, seq_index = ? WHERE entry_id = ?;",
+                        (f"{pid}-entry-{idx + 1}", idx, r["entry_id"]),
+                    )
+                tx.execute(
+                    "UPDATE portfolios SET entry_seq = ? WHERE portfolio_id = ?;",
+                    (len(remaining), pid),
+                )
+            with pytest.raises(RecoveryError, match="FILL_LEDGER_MISMATCH"):
+                PersistenceService(db).load_portfolio(pid)
+
+    def test_rejects_deleted_ledger_entry_with_unchanged_entry_seq(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "deleted_entry.db"
+        ts = _now()
+        pid = self._seed_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                last_row = tx.execute(
+                    "SELECT entry_id FROM ledger_entries WHERE portfolio_id = ? ORDER BY seq_index DESC LIMIT 1;",
+                    (pid,),
+                ).fetchone()
+                tx.execute("DELETE FROM ledger_entries WHERE entry_id = ?;", (last_row["entry_id"],))
+            with pytest.raises(RecoveryError, match="INVALID_ENTRY_SEQUENCE"):
+                PersistenceService(db).load_portfolio(pid)
+
+    def test_rejects_seq_index_gap_and_duplicate(self, tmp_path: Path) -> None:
+        db_path_gap = tmp_path / "seq_gap.db"
+        ts = _now()
+        pid = self._seed_portfolio(db_path_gap, ts)
+        with DatabaseConnection(db_path_gap) as db:
+            with db.transaction() as tx:
+                last_row = tx.execute(
+                    "SELECT entry_id, seq_index FROM ledger_entries WHERE portfolio_id = ? ORDER BY seq_index DESC LIMIT 1;",
+                    (pid,),
+                ).fetchone()
+                tx.execute(
+                    "UPDATE ledger_entries SET seq_index = ? WHERE entry_id = ?;",
+                    (int(last_row["seq_index"]) + 2, last_row["entry_id"]),
+                )
+            with pytest.raises(RecoveryError, match="INVALID_ENTRY_SEQUENCE"):
+                PersistenceService(db).load_portfolio(pid)
+
+        db_path_dup = tmp_path / "seq_dup.db"
+        pid2 = self._seed_portfolio(db_path_dup, ts)
+        with DatabaseConnection(db_path_dup) as db:
+            with db.transaction() as tx:
+                rows = tx.execute(
+                    "SELECT entry_id, seq_index FROM ledger_entries WHERE portfolio_id = ? ORDER BY seq_index ASC LIMIT 2;",
+                    (pid2,),
+                ).fetchall()
+                tx.execute(
+                    "UPDATE ledger_entries SET seq_index = ? WHERE entry_id = ?;",
+                    (int(rows[0]["seq_index"]), rows[1]["entry_id"]),
+                )
+            with pytest.raises(RecoveryError, match="INVALID_ENTRY_SEQUENCE"):
+                PersistenceService(db).load_portfolio(pid2)
+
 
