@@ -1,5 +1,11 @@
-"""Core deterministic historical replay infrastructure (Milestone 10.2a)."""
+"""Deterministic historical replay infrastructure (Milestones 10.2a–10.2c)."""
 
+from app.replay.adapter import ReplayExecutionAdapter
+from app.replay.checkpoint import (
+    CHECKPOINT_SCHEMA_VERSION,
+    CheckpointManager,
+    ReplayCheckpoint,
+)
 from app.replay.clock import SimulationClock
 from app.replay.config import (
     DEFAULT_MAX_CHECKPOINT_BYTES,
@@ -16,6 +22,18 @@ from app.replay.config import (
     ReplaySpec,
     RunManifest,
     SyncConfig,
+)
+from app.replay.digest import (
+    compute_financial_digest,
+    compute_portfolio_state_digest,
+    verify_determinism,
+)
+from app.replay.engine import (
+    CandidateGeneratorFn,
+    CandidateSpec,
+    ReplayEngine,
+    ReplayRunResult,
+    ReplayStatus,
 )
 from app.replay.exceptions import (
     CheckpointCompatibilityError,
@@ -36,7 +54,18 @@ from app.replay.isolation import (
     expand_protected_db_paths,
     resolve_sqlite_url_path,
 )
+from app.replay.market_state import (
+    BookState,
+    BookStateTransition,
+    MarketStateReconstructor,
+    ReconstructionResyncRecord,
+)
 from app.replay.scheduler import (
+    DEFAULT_MAX_PARTICIPANTS_PER_TIE,
+    DEFAULT_MAX_PAYLOAD_HASHES_PER_TIE,
+    DEFAULT_MAX_RETAINED_AMBIGUITY_RECORDS,
+    DEFAULT_MAX_RETAINED_LATE_RECORDS,
+    DEFAULT_MAX_TRACKED_SESSIONS,
     AmbiguityReason,
     AmbiguityRecord,
     EventScheduler,
@@ -47,43 +76,72 @@ from app.replay.source import (
     ScheduledEnvelope,
     resolve_effective_timestamp,
 )
+from app.replay.sync import (
+    ExecutionSynchronizer,
+    RecalculateFn,
+    SyncDecision,
+)
 
 __all__ = [
+    "CHECKPOINT_SCHEMA_VERSION",
     "DEFAULT_MAX_CHECKPOINT_BYTES",
+    "DEFAULT_MAX_PARTICIPANTS_PER_TIE",
+    "DEFAULT_MAX_PAYLOAD_HASHES_PER_TIE",
     "DEFAULT_MAX_PENDING_INTENTS",
     "DEFAULT_MAX_REORDER_WINDOW_MS",
+    "DEFAULT_MAX_RETAINED_AMBIGUITY_RECORDS",
+    "DEFAULT_MAX_RETAINED_LATE_RECORDS",
+    "DEFAULT_MAX_TRACKED_SESSIONS",
     "DEFAULT_MEMORY_TARGET_BYTES",
     "REPLAY_ENGINE_VERSION",
     "REPLAY_WORKSPACE_KIND",
     "SUPPORTED_REPLAY_FIDELITY_TIERS",
     "AmbiguityReason",
     "AmbiguityRecord",
+    "BookState",
+    "BookStateTransition",
+    "CandidateGeneratorFn",
+    "CandidateSpec",
     "CheckpointCompatibilityError",
     "CheckpointIntegrityError",
+    "CheckpointManager",
     "DatasetIntegrityError",
     "DeterminismMismatchError",
     "EventScheduler",
+    "ExecutionSynchronizer",
     "HistoricalDatasetSource",
     "L2GapPolicy",
     "LateEventRecord",
     "LookAheadViolationError",
+    "MarketStateReconstructor",
     "OrderingContradictionError",
+    "RecalculateFn",
     "ReconstructionFailureError",
+    "ReconstructionResyncRecord",
+    "ReplayCheckpoint",
     "ReplayConfig",
     "ReplayConfigError",
+    "ReplayEngine",
     "ReplayError",
+    "ReplayExecutionAdapter",
     "ReplayIsolationError",
     "ReplayLimitExceededError",
     "ReplayLimits",
+    "ReplayRunResult",
     "ReplayScope",
     "ReplaySpec",
+    "ReplayStatus",
     "ReplayWorkspace",
     "RunManifest",
     "ScheduledEnvelope",
     "SimulationClock",
     "SyncConfig",
+    "SyncDecision",
     "WorkspacePaths",
+    "compute_financial_digest",
+    "compute_portfolio_state_digest",
     "expand_protected_db_paths",
     "resolve_effective_timestamp",
     "resolve_sqlite_url_path",
+    "verify_determinism",
 ]
