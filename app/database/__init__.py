@@ -22,6 +22,11 @@ from app.database.migrations import (
     run_migrations,
 )
 from app.database.persistence_service import PersistenceService
+from app.database.read_only_connection import (
+    ReadOnlyDatabaseConnection,
+    ReadOnlyDatabaseError,
+    check_sqlite_wal_ro_support,
+)
 from app.database.repositories import (
     ExecutionRepository,
     LedgerRepository,
@@ -41,9 +46,12 @@ __all__ = [
     "PersistenceError",
     "PersistenceService",
     "PortfolioRepository",
+    "ReadOnlyDatabaseConnection",
+    "ReadOnlyDatabaseError",
     "RecoveryError",
     "SCHEMA_V1_STATEMENTS",
     "SCHEMA_VERSION_1",
+    "check_sqlite_wal_ro_support",
     "compute_execution_payload_digest",
     "datetime_to_utc_text",
     "decimal_to_text",
