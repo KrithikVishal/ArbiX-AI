@@ -101,6 +101,46 @@ def test_snapshot_consistency_metadata_invariants() -> None:
     assert meta.trading_mode == "paper"
     assert meta.trust_boundary == "untrusted_external_data"
 
+    # no_database_reads mode invariants.
+    with pytest.raises(ValidationError, match="distinct_read_transactions must be 0"):
+        SnapshotConsistencyMetadata(
+            mode="no_database_reads",
+            is_atomic_snapshot=False,
+            distinct_read_transactions=1,
+            warning="no reads",
+        )
+    with pytest.raises(ValidationError, match="is_atomic_snapshot must be False"):
+        SnapshotConsistencyMetadata(
+            mode="no_database_reads",
+            is_atomic_snapshot=True,
+            distinct_read_transactions=0,
+            warning="no reads",
+        )
+
+    # single_transaction mode invariants.
+    with pytest.raises(ValidationError, match="distinct_read_transactions must be 1"):
+        SnapshotConsistencyMetadata(
+            mode="single_transaction",
+            is_atomic_snapshot=True,
+            distinct_read_transactions=0,
+        )
+    with pytest.raises(ValidationError, match="is_atomic_snapshot must be True"):
+        SnapshotConsistencyMetadata(
+            mode="single_transaction",
+            is_atomic_snapshot=False,
+            distinct_read_transactions=1,
+            warning="not atomic",
+        )
+
+    # independent_read_transactions requires >= 2.
+    with pytest.raises(ValidationError, match="must be >= 2"):
+        SnapshotConsistencyMetadata(
+            mode="independent_read_transactions",
+            is_atomic_snapshot=False,
+            distinct_read_transactions=1,
+            warning=INDEPENDENT_TX_WARNING,
+        )
+
 
 def test_fees_section_exact_decimal_json_serialization_and_currency_isolation() -> None:
     fees = AnalystFeesSection(

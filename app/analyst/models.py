@@ -1,4 +1,4 @@
-"""Immutable Pydantic v2 models for the ArbiX AI external analyst core (Milestone 9.1).
+"""Immutable Pydantic v2 models for the ArbiX AI external analyst (Milestones 9.1–9.2).
 
 Design guarantees:
 - Wraps existing ``app.analytics.models`` outputs directly without duplicating
@@ -11,12 +11,17 @@ Design guarantees:
   transaction ID or snapshot commit ID).
 - Multi-section bundles retrieved via independent ``AnalyticsService`` read calls
   must carry ``is_atomic_snapshot=False`` and a non-empty warning.
+- Risk reporting strictly separates:
+    1. Executed candidate risk assessments (SQLite ``executions.risk_assessment_json``).
+    2. Rejected opportunity records (optional external scan JSON).
+    3. Unavailable scan history.
+  No combined approval rate is ever computed across these categories.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 from typing import Literal
 
@@ -33,13 +38,42 @@ from app.analytics.models import (
 )
 from app.data.models import _normalize_utc_timestamp
 
+
+def _to_finite_decimal(value: object, field_name: str = "value") -> Decimal:
+    """Convert input to a finite Decimal, rejecting bool/float/NaN/Infinity."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite Decimal, not bool.")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, str)):
+        try:
+            dec = Decimal(str(value))
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(f"{field_name} is not a valid Decimal: {value!r}.") from exc
+    else:
+        raise ValueError(f"{field_name} must be a finite Decimal, int, or str; got {type(value).__name__}.")
+    if not dec.is_finite():
+        raise ValueError(f"{field_name} must be finite, got {value!r}.")
+    return dec
+
 ANALYST_REPORT_SCHEMA_VERSION = "1.0.0"
+SCAN_FILE_SCHEMA_VERSION = "1.0.0"
 
 INDEPENDENT_TX_WARNING = (
     "Report sections were retrieved via independent SQLite read transactions and do not "
     "represent a single atomic database snapshot. If the paper-trading engine committed "
     "writes during report generation, totals or counts across sections may reflect "
     "different commit points."
+)
+
+NO_DATABASE_READS_WARNING = (
+    "No SQLite read transactions were executed for this report; database snapshot "
+    "atomicity does not apply."
+)
+
+EXECUTED_RISK_SCOPE_NOTE = (
+    "Contains executed candidates only (from persisted executions.risk_assessment_json). "
+    "Not representative of all detected, screened, or rejected opportunities."
 )
 
 SectionName = Literal[
@@ -49,6 +83,8 @@ SectionName = Literal[
     "execution",
     "positions",
     "history",
+    "risk_executed",
+    "risk_scan_rejected",
 ]
 
 DataAvailabilityStatus = Literal["available", "partial", "unavailable"]
@@ -66,7 +102,7 @@ class SectionProvenance(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     section_name: SectionName
-    source: Literal["sqlite_analytics_service", "unavailable"]
+    source: Literal["sqlite_analytics_service", "sqlite_executions_table", "scan_json_file", "unavailable"]
     retrieved_at_utc: datetime | None = None
     section_read_sequence: int | None = Field(default=None, ge=1)
     available: bool
@@ -99,17 +135,40 @@ class SnapshotConsistencyMetadata(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    mode: Literal["single_transaction", "independent_read_transactions"]
+    mode: Literal["no_database_reads", "single_transaction", "independent_read_transactions"]
     is_atomic_snapshot: bool
     distinct_read_transactions: int = Field(..., ge=0)
     warning: str | None = None
 
     @model_validator(mode="after")
     def validate_consistency_invariants(self) -> "SnapshotConsistencyMetadata":
-        if self.mode == "independent_read_transactions" and self.is_atomic_snapshot:
-            raise ValueError(
-                "is_atomic_snapshot must be False when mode is 'independent_read_transactions'."
-            )
+        if self.mode == "no_database_reads":
+            if self.distinct_read_transactions != 0:
+                raise ValueError(
+                    "distinct_read_transactions must be 0 when mode is 'no_database_reads'."
+                )
+            if self.is_atomic_snapshot:
+                raise ValueError(
+                    "is_atomic_snapshot must be False when mode is 'no_database_reads'."
+                )
+        elif self.mode == "single_transaction":
+            if self.distinct_read_transactions != 1:
+                raise ValueError(
+                    "distinct_read_transactions must be 1 when mode is 'single_transaction'."
+                )
+            if not self.is_atomic_snapshot:
+                raise ValueError(
+                    "is_atomic_snapshot must be True when mode is 'single_transaction'."
+                )
+        elif self.mode == "independent_read_transactions":
+            if self.distinct_read_transactions < 2:
+                raise ValueError(
+                    "distinct_read_transactions must be >= 2 when mode is 'independent_read_transactions'."
+                )
+            if self.is_atomic_snapshot:
+                raise ValueError(
+                    "is_atomic_snapshot must be False when mode is 'independent_read_transactions'."
+                )
         if not self.is_atomic_snapshot and not (self.warning and self.warning.strip()):
             raise ValueError(
                 "A non-empty warning is required whenever is_atomic_snapshot is False."
@@ -245,8 +304,130 @@ class AnalystHistorySection(BaseModel):
     period_filter_semantics: str
 
 
+class ExecutedRiskAssessmentRecord(BaseModel):
+    """Risk assessment persisted on an executed paper trade (untrusted string fields)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    execution_id: str = Field(..., min_length=1, max_length=256)
+    opportunity_id: str = Field(..., min_length=1, max_length=256)
+    status: str = Field(..., min_length=1, max_length=64)
+    outcome: str = Field(..., min_length=1, max_length=64)
+    started_at: datetime
+    approved: bool
+    risk_status: str = Field(..., min_length=1, max_length=64)
+    evaluated_notional: Decimal
+    evaluated_net_profit: Decimal
+    evaluated_net_return_percent: Decimal
+    currency: str = Field(..., min_length=1, max_length=32)
+    evaluation_timestamp: datetime
+    rejection_reasons: tuple[str, ...] = ()
+
+    @field_validator("started_at", "evaluation_timestamp", mode="before")
+    @classmethod
+    def validate_utc(cls, value: object) -> datetime:
+        return _normalize_utc_timestamp(value)
+
+    @field_validator(
+        "evaluated_notional",
+        "evaluated_net_profit",
+        "evaluated_net_return_percent",
+        mode="before",
+    )
+    @classmethod
+    def validate_decimal(cls, value: object, info: object) -> Decimal:
+        return _to_finite_decimal(value, getattr(info, "field_name", "value"))
+
+
+class RejectedScanOpportunityRecord(BaseModel):
+    """Strictly validated rejected opportunity imported from an external scan JSON file."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    opportunity_id: str = Field(..., min_length=1, max_length=256)
+    strategy: str = Field(..., min_length=1, max_length=64)
+    exchange_ids: tuple[str, ...] = Field(..., min_length=1, max_length=16)
+    reason_codes: tuple[str, ...] = Field(..., min_length=1, max_length=64)
+    reason_messages: tuple[str, ...] = Field(default=(), max_length=64)
+    evaluated_at_utc: datetime
+    theoretical_net_profit: Decimal | None = None
+    currency: str | None = Field(default=None, max_length=32)
+
+    @field_validator("evaluated_at_utc", mode="before")
+    @classmethod
+    def validate_evaluated_at(cls, value: object) -> datetime:
+        return _normalize_utc_timestamp(value)
+
+    @field_validator("theoretical_net_profit", mode="before")
+    @classmethod
+    def validate_optional_decimal(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _to_finite_decimal(value, "theoretical_net_profit")
+
+    @field_validator("exchange_ids", "reason_codes", "reason_messages")
+    @classmethod
+    def validate_bounded_strings(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        for item in values:
+            if len(item) > 512:
+                raise ValueError("Scan record string item exceeds 512-character limit.")
+        return values
+
+
+class ScanFileEnvelope(BaseModel):
+    """Strict outer schema for optional external rejected-opportunity scan JSON files."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: Literal["1.0.0"]
+    scanned_at_utc: datetime
+    rejected_opportunities: tuple[RejectedScanOpportunityRecord, ...] = ()
+
+    @field_validator("scanned_at_utc", mode="before")
+    @classmethod
+    def validate_scanned_at(cls, value: object) -> datetime:
+        return _normalize_utc_timestamp(value)
+
+
+class ScanHistoryAvailability(BaseModel):
+    """Explicit availability record for external scan-file history."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: Literal["available", "unavailable"]
+    reason: str | None = None
+    scan_file_path: str | None = None
+    scanned_at_utc: datetime | None = None
+    record_count: int = Field(default=0, ge=0)
+
+    @field_validator("scanned_at_utc", mode="before")
+    @classmethod
+    def validate_optional_utc(cls, value: object) -> datetime | None:
+        if value is None:
+            return None
+        return _normalize_utc_timestamp(value)
+
+
+class AnalystRiskSection(BaseModel):
+    """Three-way separated risk section (never computes a combined approval rate).
+
+    1. ``executed_risk_assessments`` — persisted ``executions.risk_assessment_json``.
+    2. ``rejected_scan_opportunities`` — optional external scan JSON file.
+    3. ``scan_history_availability`` — explicit unavailable/available status.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    data_status: DataAvailabilityStatus
+    executed_risk_scope_note: str = EXECUTED_RISK_SCOPE_NOTE
+    executed_risk_assessments: tuple[ExecutedRiskAssessmentRecord, ...] = ()
+    rejected_scan_opportunities: tuple[RejectedScanOpportunityRecord, ...] = ()
+    scan_history_availability: ScanHistoryAvailability
+    period_filter_semantics: str
+
+
 class AnalystReportBundle(BaseModel):
-    """Immutable top-level Milestone 9.1 analyst core report bundle."""
+    """Immutable top-level Milestone 9.1–9.2 analyst report bundle."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -257,3 +438,4 @@ class AnalystReportBundle(BaseModel):
     execution: AnalystExecutionSection | None = None
     positions: AnalystPositionsSection | None = None
     history: AnalystHistorySection | None = None
+    risk: AnalystRiskSection | None = None

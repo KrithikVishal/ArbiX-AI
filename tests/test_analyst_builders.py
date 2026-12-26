@@ -288,3 +288,119 @@ def test_analyst_period_guard_and_errors(tmp_path: Path) -> None:
                 build_analyst_report_bundle(da, "does-not-exist")
     finally:
         writer.close()
+
+
+def test_snapshot_provenance_accounting_regressions(tmp_path: Path) -> None:
+    """Milestone 9.2.1 regression coverage for distinct_read_transactions vs section_read_sequence."""
+    import json
+
+    from app.analyst import ALL_SECTIONS, NO_DATABASE_READS_WARNING
+
+    db_path = tmp_path / "prov.db"
+    writer = _seed_trading_db(db_path, "pf-prov")
+    scan_path = tmp_path / "scan.json"
+    scan_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "scanned_at_utc": "2026-09-01T12:00:00+00:00",
+                "rejected_opportunities": [
+                    {
+                        "opportunity_id": "opp-rej-prov",
+                        "strategy": "triangular",
+                        "exchange_ids": ["binance"],
+                        "reason_codes": ["BELOW_MIN_PROFIT"],
+                        "evaluated_at_utc": "2026-09-01T12:00:00+00:00",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    try:
+        with AnalystDataAccess(db_path) as da:
+            # 1. Full report without scan file: exactly 5 SQLite reads.
+            full_no_scan = build_analyst_report_bundle(
+                da,
+                "pf-prov",
+                sections=ALL_SECTIONS,
+                scan_file=None,
+                now=T4,
+            )
+            sc1 = full_no_scan.metadata.snapshot_consistency
+            assert sc1.mode == "independent_read_transactions"
+            assert sc1.is_atomic_snapshot is False
+            assert sc1.distinct_read_transactions == 5
+            assert sc1.warning == INDEPENDENT_TX_WARNING
+            by_name_1 = {s.section_name: s for s in full_no_scan.metadata.sections}
+            assert by_name_1["summary"].section_read_sequence == 1
+            assert by_name_1["profitability"].section_read_sequence == 2
+            assert by_name_1["fees"].section_read_sequence == 2
+            assert by_name_1["positions"].section_read_sequence == 2
+            assert by_name_1["execution"].section_read_sequence == 3
+            assert by_name_1["history"].section_read_sequence == 4
+            assert by_name_1["risk_executed"].section_read_sequence == 5
+            assert by_name_1["risk_scan_rejected"].available is False
+            assert by_name_1["risk_scan_rejected"].section_read_sequence is None
+
+            # 2. Full report WITH scan file: STILL 5 SQLite reads; scan gets section ordinal 6.
+            full_with_scan = build_analyst_report_bundle(
+                da,
+                "pf-prov",
+                sections=ALL_SECTIONS,
+                scan_file=scan_path,
+                now=T4,
+            )
+            sc2 = full_with_scan.metadata.snapshot_consistency
+            assert sc2.mode == "independent_read_transactions"
+            assert sc2.is_atomic_snapshot is False
+            assert sc2.distinct_read_transactions == 5
+            assert sc2.warning == INDEPENDENT_TX_WARNING
+            by_name_2 = {s.section_name: s for s in full_with_scan.metadata.sections}
+            assert by_name_2["summary"].section_read_sequence == 1
+            assert by_name_2["profitability"].section_read_sequence == 2
+            assert by_name_2["fees"].section_read_sequence == 2
+            assert by_name_2["positions"].section_read_sequence == 2
+            assert by_name_2["execution"].section_read_sequence == 3
+            assert by_name_2["history"].section_read_sequence == 4
+            assert by_name_2["risk_executed"].section_read_sequence == 5
+            assert by_name_2["risk_scan_rejected"].source == "scan_json_file"
+            assert by_name_2["risk_scan_rejected"].section_read_sequence == 6
+
+            # 3. Scan-only report WITH scan file: 0 SQLite reads -> no_database_reads.
+            scan_only_with = build_analyst_report_bundle(
+                da,
+                "pf-prov",
+                sections=("risk_scan_rejected",),
+                scan_file=scan_path,
+                now=T4,
+            )
+            sc3 = scan_only_with.metadata.snapshot_consistency
+            assert sc3.mode == "no_database_reads"
+            assert sc3.is_atomic_snapshot is False
+            assert sc3.distinct_read_transactions == 0
+            assert sc3.warning == NO_DATABASE_READS_WARNING
+            assert NO_DATABASE_READS_WARNING in scan_only_with.metadata.known_limitations
+            assert len(scan_only_with.metadata.sections) == 1
+            assert scan_only_with.metadata.sections[0].section_read_sequence == 1
+
+            # 4. Scan-only report WITHOUT scan file: 0 SQLite reads -> no_database_reads.
+            scan_only_without = build_analyst_report_bundle(
+                da,
+                "pf-prov",
+                sections=("risk_scan_rejected",),
+                scan_file=None,
+                now=T4,
+            )
+            sc4 = scan_only_without.metadata.snapshot_consistency
+            assert sc4.mode == "no_database_reads"
+            assert sc4.is_atomic_snapshot is False
+            assert sc4.distinct_read_transactions == 0
+            assert sc4.warning == NO_DATABASE_READS_WARNING
+            assert NO_DATABASE_READS_WARNING in scan_only_without.metadata.known_limitations
+            assert len(scan_only_without.metadata.sections) == 1
+            assert scan_only_without.metadata.sections[0].available is False
+            assert scan_only_without.metadata.sections[0].section_read_sequence is None
+    finally:
+        writer.close()
