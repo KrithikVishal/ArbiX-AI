@@ -250,8 +250,11 @@ def test_backtest_engine_deterministic_repeat_and_accounting(tmp_path: Path) -> 
         r2.financial_output_digest,
         replay_spec_id=r1.replay_result.replay_spec_id,
     )
-    assert r1.metrics.initial_equity == Decimal("10000")
+    assert r1.metrics.initial_equity > Decimal("10000")  # includes 0.5 BTC valued at start_utc
     assert r1.metrics.net_pnl == r1.metrics.gross_pnl - r1.metrics.total_fees
+    assert r1.metrics.net_pnl == r1.metrics.final_equity - r1.metrics.initial_equity
+    assert r1.metrics.realized_pnl + r1.metrics.unrealized_pnl == r1.metrics.net_pnl
+    assert r1.equity_curve[-1].equity == r1.metrics.final_equity
     assert r1.metrics.sufficient_sample is False
     assert r1.metrics.annualized_return_percent is None  # duration < 1 day
     assert r1.replay_result.status == "completed"

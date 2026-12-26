@@ -220,6 +220,111 @@ class HistoricalDatasetSource:
                     f"CORRUPTED_PARTITION: failed streaming '{part.relative_path}' ({exc})."
                 ) from exc
 
+    def verify_and_stream_merged(
+        self,
+        *,
+        exchanges: tuple[str, ...] = (),
+        symbols: tuple[str, ...] = (),
+    ) -> Iterator[ScheduledEnvelope]:
+        """Bounded k-way chronological merge across matching gzip JSONL partitions.
+
+        Holds at most one head envelope per matching partition in memory — never
+        loads full partitions or the entire dataset. Uses deterministic intra-session
+        ``capture_sequence`` ahead of ``(exchange, symbol)`` when breaking timestamp ties.
+        """
+        import heapq
+
+        manifest = self.verify()
+        base_dir = self._store._safe_dataset_dir(self._dataset_id)
+        ex_filter = {e.lower() for e in exchanges} if exchanges else None
+        sym_filter = {s.upper() for s in symbols} if symbols else None
+
+        matching = [
+            part
+            for part in manifest.partitions
+            if (ex_filter is None or part.exchange.lower() in ex_filter)
+            and (sym_filter is None or part.symbol.upper() in sym_filter)
+        ]
+
+        seen_pairs: set[tuple[str, str]] = set()
+        for part in matching:
+            pair = (part.exchange, part.symbol)
+            if pair not in seen_pairs:
+                if len(seen_pairs) >= self._limits.max_active_symbols:
+                    raise ReplayLimitExceededError(
+                        f"MAX_ACTIVE_SYMBOLS_EXCEEDED: limit {self._limits.max_active_symbols} "
+                        "exceeded."
+                    )
+                seen_pairs.add(pair)
+
+        def _iter_partition(part) -> Iterator[ScheduledEnvelope]:
+            part_path = self._store._safe_partition_path(base_dir, part.relative_path)
+            line_idx = 0
+            try:
+                with gzip.open(part_path, "rb") as gz:
+                    while True:
+                        raw_line = gz.readline(self._limits.max_event_bytes + 1)
+                        if not raw_line:
+                            break
+                        if len(raw_line) > self._limits.max_event_bytes:
+                            raise ReplayLimitExceededError(
+                                f"EVENT_TOO_LARGE: event in '{part.relative_path}' at line "
+                                f"{line_idx} exceeds {self._limits.max_event_bytes} bytes."
+                            )
+                        text = raw_line.decode("utf-8").strip()
+                        if not text:
+                            line_idx += 1
+                            continue
+                        parsed = parse_strict_historical_json(text)
+                        if not isinstance(parsed, dict):
+                            raise DatasetIntegrityError(
+                                f"MALFORMED_RECORD: expected JSON object in "
+                                f"'{part.relative_path}' at line {line_idx}."
+                            )
+                        event = validate_event_dict(parsed, expected_tier=manifest.fidelity_tier)
+                        effective_ts = resolve_effective_timestamp(event, self._availability_mode)
+                        payload_sha256 = compute_event_payload_sha256(event)
+                        yield ScheduledEnvelope(
+                            event=event,
+                            effective_ts=effective_ts,
+                            payload_sha256=payload_sha256,
+                            partition_relative_path=part.relative_path,
+                            logical_line_index=line_idx,
+                            source_ordinal=0,
+                        )
+                        line_idx += 1
+            except DatasetLimitExceededError as exc:
+                raise ReplayLimitExceededError(str(exc)) from exc
+            except (OSError, EOFError, UnicodeDecodeError) as exc:
+                raise DatasetIntegrityError(
+                    f"CORRUPTED_PARTITION: failed streaming '{part.relative_path}' ({exc})."
+                ) from exc
+
+        def _merge_key(env: ScheduledEnvelope) -> tuple[object, ...]:
+            ev = env.event
+            if self._availability_mode == "arrival_time":
+                session_id = ev.collector_session_id or ""
+                seq_rank = (0, ev.capture_sequence) if ev.capture_sequence is not None else (1, 0)
+                return (env.effective_ts, session_id, seq_rank, env.payload_sha256)
+            seq_rank = (0, ev.sequence_id) if ev.sequence_id is not None else (1, 0)
+            return (env.effective_ts, ev.exchange, ev.symbol, seq_rank, env.payload_sha256)
+
+        iterators = [_iter_partition(part) for part in matching]
+        heap: list[tuple[tuple[object, ...], int, ScheduledEnvelope]] = []
+        for idx, it in enumerate(iterators):
+            first = next(it, None)
+            if first is not None:
+                heapq.heappush(heap, (_merge_key(first), idx, first))
+
+        global_ordinal = 0
+        while heap:
+            _, idx, env = heapq.heappop(heap)
+            yield env.model_copy(update={"source_ordinal": global_ordinal})
+            global_ordinal += 1
+            nxt = next(iterators[idx], None)
+            if nxt is not None:
+                heapq.heappush(heap, (_merge_key(nxt), idx, nxt))
+
 
 __all__ = [
     "HistoricalDatasetSource",

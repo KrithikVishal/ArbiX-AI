@@ -31,12 +31,18 @@ def compute_backtest_metrics(
     trade_pnls: Sequence[Decimal],
     equity_curve: Sequence[EquityPoint],
     rejected_opportunities: int,
+    realized_pnl: Decimal | None = None,
+    unrealized_pnl: Decimal | None = None,
     start_utc: datetime | None = None,
     end_utc: datetime | None = None,
     min_sample_trades: int = _MIN_SAMPLE_TRADES,
 ) -> BacktestMetrics:
     """Compute exact-Decimal performance metrics from committed backtest results."""
     net_pnl = gross_pnl - total_fees
+    resolved_realized = net_pnl if realized_pnl is None else realized_pnl
+    resolved_unrealized = (
+        net_pnl - resolved_realized if unrealized_pnl is None else unrealized_pnl
+    )
     net_return_percent = (
         (net_pnl / initial_equity) * Decimal("100")
         if initial_equity > Decimal("0")
@@ -101,6 +107,8 @@ def compute_backtest_metrics(
         gross_pnl=gross_pnl,
         total_fees=total_fees,
         net_pnl=net_pnl,
+        realized_pnl=resolved_realized,
+        unrealized_pnl=resolved_unrealized,
         net_return_percent=net_return_percent,
         annualized_return_percent=annualized_return_percent,
         max_drawdown=max_dd,

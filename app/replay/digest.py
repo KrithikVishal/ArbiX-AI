@@ -19,6 +19,8 @@ from app.trading.portfolio import PortfolioState
 
 
 def _canonicalize(value: object) -> object:
+    if hasattr(value, "model_dump"):
+        return _canonicalize(value.model_dump(mode="json"))
     if isinstance(value, Decimal):
         normalized = value.normalize()
         return "0" if normalized == Decimal("0") else format(normalized, "f")
@@ -26,6 +28,8 @@ def _canonicalize(value: object) -> object:
         return value.astimezone(timezone.utc).isoformat()
     if isinstance(value, dict):
         return {str(k): _canonicalize(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (set, frozenset)):
+        return sorted((_canonicalize(item) for item in value), key=str)
     if isinstance(value, (list, tuple)):
         return [_canonicalize(item) for item in value]
     return value

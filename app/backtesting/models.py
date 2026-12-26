@@ -59,7 +59,7 @@ class BacktestConfig(BaseModel):
 
 
 class EquityPoint(BaseModel):
-    """Single point on a backtest's simulated equity and drawdown curve."""
+    """Single mark-to-market point on a backtest's equity and drawdown curve."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -68,11 +68,18 @@ class EquityPoint(BaseModel):
     drawdown: Decimal
     drawdown_percent: Decimal
     realized_pnl: Decimal
+    unrealized_pnl: Decimal = Decimal("0")
     open_exposure: Decimal = Decimal("0")
 
 
 class BacktestMetrics(BaseModel):
     """Exact-Decimal backtest performance metrics separating gross vs. net P&L.
+
+    Accounting identity:
+        - ``net_pnl == final_equity - initial_equity`` (mark-to-market total)
+        - ``gross_pnl == net_pnl + total_fees``
+        - ``net_pnl == gross_pnl - total_fees``
+        - ``unrealized_pnl == net_pnl - realized_pnl``
 
     Metrics that lack sufficient data (e.g., ``annualized_return_percent`` on short
     runs, ``win_rate`` with zero trades, ``profit_factor`` with zero losing trades,
@@ -87,6 +94,8 @@ class BacktestMetrics(BaseModel):
     gross_pnl: Decimal
     total_fees: Decimal
     net_pnl: Decimal
+    realized_pnl: Decimal = Decimal("0")
+    unrealized_pnl: Decimal = Decimal("0")
     net_return_percent: Decimal
     annualized_return_percent: Decimal | None = None
     max_drawdown: Decimal

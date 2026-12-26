@@ -113,8 +113,7 @@ class ReplayExecutionAdapter:
         return history[-1].execution_id if history else None
 
     def current_entry_seq(self) -> int:
-        entries = self._session.entries
-        return entries[-1].seq_index if entries else 0
+        return len(self._session.entries)
 
     def export_portfolio_state(self) -> dict[str, object]:
         return self._session.export_state()
@@ -129,13 +128,30 @@ class ReplayExecutionAdapter:
         now: datetime,
         open_exposure: Decimal = Decimal("0"),
     ) -> RiskContext:
-        """Build a fresh ``RiskContext`` from the latest committed portfolio state."""
-        state = self._session.snapshot(now=now)
+        """Build a fresh ``RiskContext`` using simulated-day UTC P&L from committed ledger entries.
+
+        Resets automatically at 00:00:00 UTC each simulated day. Never confuses lifetime
+        cumulative realized P&L with daily P&L.
+        """
+        from datetime import timedelta, timezone
+
+        now_utc = now.astimezone(timezone.utc)
+        day_start = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc)
+        day_end = day_start + timedelta(days=1)
         ccy = currency.upper()
-        total_realized = state.realized_pnl.get(ccy, Decimal("0"))
+        daily_pnl = sum(
+            (
+                entry.amount
+                for entry in self._session.entries
+                if entry.entry_type == "realized_pnl_adjustment"
+                and entry.currency.upper() == ccy
+                and day_start <= entry.timestamp.astimezone(timezone.utc) < day_end
+            ),
+            Decimal("0"),
+        )
         return RiskContext(
             currency=ccy,
-            daily_pnl=total_realized,
+            daily_pnl=daily_pnl,
             open_exposure=open_exposure,
         )
 

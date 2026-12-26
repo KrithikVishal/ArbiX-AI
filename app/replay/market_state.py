@@ -44,6 +44,8 @@ BookState = Literal[
     "QUARANTINED",
 ]
 
+DEFAULT_MAX_RESYNC_RECORDS = 1_000
+
 _EXECUTABLE_STATES = frozenset({"VALID_SNAPSHOT", "VALID_INCREMENTAL"})
 
 
@@ -127,15 +129,21 @@ class MarketStateReconstructor:
         availability_mode: AvailabilityMode = "arrival_time",
         l2_gap_policy: L2GapPolicy = "fail_on_gap",
         max_active_symbols: int = 200,
+        max_resync_records: int = DEFAULT_MAX_RESYNC_RECORDS,
     ) -> None:
         if max_active_symbols < 1:
             raise ValueError("max_active_symbols must be >= 1.")
+        if max_resync_records < 0:
+            raise ValueError("max_resync_records must be >= 0.")
         self._availability_mode = availability_mode
         self._l2_gap_policy = l2_gap_policy
         self._max_active_symbols = max_active_symbols
+        self._max_resync_records = max_resync_records
         self._books: dict[tuple[str, str], _SymbolBookEntry] = {}
         self._dropped_unsynced_deltas: int = 0
+        self._total_resync_count: int = 0
         self._resync_records: list[ReconstructionResyncRecord] = []
+        self._resync_records_truncated: bool = False
 
     @property
     def l2_gap_policy(self) -> L2GapPolicy:
@@ -146,7 +154,18 @@ class MarketStateReconstructor:
         return self._dropped_unsynced_deltas
 
     @property
+    def total_resync_count(self) -> int:
+        """Exact total count of snapshot resynchronizations (never truncated)."""
+        return self._total_resync_count
+
+    @property
+    def resync_records_truncated(self) -> bool:
+        """True if one or more resync detail records were omitted due to retention cap."""
+        return self._resync_records_truncated
+
+    @property
     def resync_records(self) -> tuple[ReconstructionResyncRecord, ...]:
+        """Bounded retained sample of snapshot resynchronization records."""
         return tuple(self._resync_records)
 
     def _get_or_create(self, exchange: str, symbol: str) -> _SymbolBookEntry:
@@ -224,15 +243,19 @@ class MarketStateReconstructor:
                 )
 
             if prev in ("INVALID_GAP", "QUARANTINED"):
-                self._resync_records.append(
-                    ReconstructionResyncRecord(
-                        exchange=exchange,
-                        symbol=symbol,
-                        previous_state=prev,
-                        resynced_at_utc=effective_ts,
-                        snapshot_event_hash=payload_sha256,
+                self._total_resync_count += 1
+                if len(self._resync_records) < self._max_resync_records:
+                    self._resync_records.append(
+                        ReconstructionResyncRecord(
+                            exchange=exchange,
+                            symbol=symbol,
+                            previous_state=prev,
+                            resynced_at_utc=effective_ts,
+                            snapshot_event_hash=payload_sha256,
+                        )
                     )
-                )
+                else:
+                    self._resync_records_truncated = True
 
             entry.bids = new_bids
             entry.asks = new_asks
@@ -389,6 +412,9 @@ class MarketStateReconstructor:
         return {
             "books": books_out,
             "dropped_unsynced_deltas": self._dropped_unsynced_deltas,
+            "total_resync_count": self._total_resync_count,
+            "resync_records_truncated": self._resync_records_truncated,
+            "resync_records": [r.model_dump(mode="json") for r in self._resync_records],
         }
 
     def restore_state(self, state: dict[str, object]) -> None:
@@ -414,9 +440,19 @@ class MarketStateReconstructor:
             entry.snapshot_event_hash = payload["snapshot_event_hash"]
             self._books[(ex, sym)] = entry
         self._dropped_unsynced_deltas = int(state.get("dropped_unsynced_deltas", 0))
+        self._total_resync_count = int(state.get("total_resync_count", 0))
+        self._resync_records_truncated = bool(state.get("resync_records_truncated", False))
+        raw_resyncs = state.get("resync_records", [])
+        if isinstance(raw_resyncs, list):
+            self._resync_records = [
+                ReconstructionResyncRecord.model_validate(item) for item in raw_resyncs
+            ]
+        else:
+            self._resync_records = []
 
 
 __all__ = [
+    "DEFAULT_MAX_RESYNC_RECORDS",
     "BookState",
     "BookStateTransition",
     "MarketStateReconstructor",
