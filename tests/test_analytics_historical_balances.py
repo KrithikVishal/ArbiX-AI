@@ -1107,3 +1107,37 @@ def test_balance_record_validation_duplicates_negative_and_noncanonical(tmp_path
     with pytest.raises(AnalyticsDataError, match="INVALID_BALANCE_RECORD"):
         AnalyticsService(db4).get_historical_balance_report("pf-ec")
 
+
+def test_analytics_data_error_rejects_unsupported_values_and_keys() -> None:
+    from pydantic import BaseModel
+
+    class _MutableBox:
+        def __init__(self, x: int) -> None:
+            self.x = x
+
+    class _MutableModel(BaseModel):
+        value: str
+
+    # 1) Mutable custom class instance as diagnostic value
+    with pytest.raises(TypeError, match="Unsupported diagnostic value type: _MutableBox"):
+        AnalyticsDataError("bad", details={"obj": _MutableBox(1)})
+
+    # 2) Mutable Pydantic model as diagnostic value
+    with pytest.raises(TypeError, match="Unsupported diagnostic value type: _MutableModel"):
+        AnalyticsDataError("bad", details={"model": _MutableModel(value="x")})
+
+    # 3) Unsupported mapping key (outer and nested)
+    with pytest.raises(TypeError, match="Unsupported diagnostic mapping key type"):
+        AnalyticsDataError("bad", details={("a", "b"): "value"})  # type: ignore[dict-item]
+    with pytest.raises(TypeError, match="Unsupported diagnostic mapping key type"):
+        AnalyticsDataError("bad", details={"nested": {frozenset({"k"}): "value"}})
+
+    # 4) Unsupported value nested inside a list
+    with pytest.raises(TypeError, match="Unsupported diagnostic value type: _MutableBox"):
+        AnalyticsDataError("bad", details={"items": ["ok", _MutableBox(2)]})
+
+    # 5) Unsupported value nested inside a mapping
+    with pytest.raises(TypeError, match="Unsupported diagnostic value type: _MutableModel"):
+        AnalyticsDataError("bad", details={"nested": {"inner": _MutableModel(value="y")}})
+
+
