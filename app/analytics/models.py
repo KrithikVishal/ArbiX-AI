@@ -456,3 +456,185 @@ class ExecutionPerformanceReport(BaseModel):
     @field_serializer("by_status", "by_outcome")
     def serialize_count_maps(self, value: MappingProxyType[str, int]) -> dict[str, int]:
         return dict(value)
+
+
+class PositionProfitabilitySummary(BaseModel):
+    """Per-position profitability summary reusing persisted ``PortfolioLedger`` values.
+
+    ``realized_pnl`` is denominated in ``quote_currency`` and already incorporates
+    buy-side base fees (via net-quantity average cost) and sell-side quote fees
+    (via net proceeds). Untracked sales are excluded from ``realized_pnl``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    exchange_id: str
+    symbol: str
+    base_currency: str
+    quote_currency: str
+    quantity: Decimal
+    gross_quantity_acquired: Decimal
+    average_entry_price: Decimal
+    cost_basis: Decimal
+    realized_pnl: Decimal
+    unrealized_pnl: Decimal | None = None
+    unrealized_pnl_available: bool = False
+    total_buy_fees_base: Decimal
+    total_buy_fees_quote_equivalent: Decimal
+    untracked_sold_quantity: Decimal
+    has_tracked_inventory: bool
+    has_untracked_sales: bool
+    updated_at: datetime
+
+    @field_validator("updated_at", mode="before")
+    @classmethod
+    def validate_updated_at(cls, value: object) -> datetime:
+        return _normalize_utc_timestamp(value)
+
+
+class UntrackedInventorySummary(BaseModel):
+    """Summary of sold quantity exceeding tracked spot inventory (excluded from realized P&L)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    exchange_id: str
+    symbol: str
+    base_currency: str
+    quote_currency: str
+    untracked_sold_quantity: Decimal
+    has_tracked_inventory: bool
+    remaining_tracked_quantity: Decimal
+    updated_at: datetime
+
+    @field_validator("updated_at", mode="before")
+    @classmethod
+    def validate_updated_at(cls, value: object) -> datetime:
+        return _normalize_utc_timestamp(value)
+
+
+class ExchangeProfitabilityBreakdown(BaseModel):
+    """Per-exchange realized P&L and fee breakdown strictly grouped by currency."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    exchange_id: str
+    position_count: int = Field(default=0, ge=0)
+    fill_count: int = Field(default=0, ge=0)
+    realized_pnl_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    buy_fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    sell_fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    @field_serializer(
+        "realized_pnl_by_currency",
+        "fees_by_currency",
+        "buy_fees_by_currency",
+        "sell_fees_by_currency",
+    )
+    def serialize_maps(self, value: MappingProxyType[str, Decimal]) -> dict[str, Decimal]:
+        return dict(value)
+
+
+class SymbolProfitabilityBreakdown(BaseModel):
+    """Per-symbol realized P&L and fee breakdown strictly grouped by currency."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    symbol: str
+    base_currency: str
+    quote_currency: str
+    exchanges: tuple[str, ...] = ()
+    position_count: int = Field(default=0, ge=0)
+    fill_count: int = Field(default=0, ge=0)
+    realized_pnl_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    buy_fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    sell_fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    @field_serializer(
+        "realized_pnl_by_currency",
+        "fees_by_currency",
+        "buy_fees_by_currency",
+        "sell_fees_by_currency",
+    )
+    def serialize_maps(self, value: MappingProxyType[str, Decimal]) -> dict[str, Decimal]:
+        return dict(value)
+
+
+class SideFeeBreakdown(BaseModel):
+    """Per-side (buy/sell) trading fee breakdown strictly grouped by currency."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    side: str
+    fill_count: int = Field(default=0, ge=0)
+    fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    @field_serializer("fees_by_currency")
+    def serialize_maps(self, value: MappingProxyType[str, Decimal]) -> dict[str, Decimal]:
+        return dict(value)
+
+
+class PortfolioProfitabilityReport(BaseModel):
+    """Top-level immutable Milestone 7.2 portfolio profitability and P&L report."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    portfolio_id: str
+    schema_version: int = Field(..., ge=0)
+    period_start: datetime | None = None
+    period_end: datetime | None = None
+    realized_pnl_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    buy_fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    sell_fees_by_currency: MappingProxyType[str, Decimal] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    positive_pnl_position_count: int = Field(default=0, ge=0)
+    negative_pnl_position_count: int = Field(default=0, ge=0)
+    zero_pnl_position_count: int = Field(default=0, ge=0)
+    tracked_inventory_position_count: int = Field(default=0, ge=0)
+    untracked_only_position_count: int = Field(default=0, ge=0)
+    positions: tuple[PositionProfitabilitySummary, ...] = ()
+    untracked_inventory: tuple[UntrackedInventorySummary, ...] = ()
+    by_exchange: tuple[ExchangeProfitabilityBreakdown, ...] = ()
+    by_symbol: tuple[SymbolProfitabilityBreakdown, ...] = ()
+    by_side_fees: tuple[SideFeeBreakdown, ...] = ()
+    unrealized_pnl_available: bool = False
+    unrealized_pnl_note: str = ""
+    accounting_conventions: tuple[str, ...] = ()
+    data_limitations: tuple[str, ...] = ()
+
+    @field_serializer(
+        "realized_pnl_by_currency",
+        "fees_by_currency",
+        "buy_fees_by_currency",
+        "sell_fees_by_currency",
+    )
+    def serialize_maps(self, value: MappingProxyType[str, Decimal]) -> dict[str, Decimal]:
+        return dict(value)
+

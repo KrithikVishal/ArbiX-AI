@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from types import MappingProxyType
 
-from app.analytics.exceptions import PortfolioNotFoundError
+from app.analytics.exceptions import AnalyticsDataError, PortfolioNotFoundError
 from app.analytics.metrics import (
     compute_average_decimal,
     compute_duration_statistics,
@@ -18,6 +18,7 @@ from app.analytics.metrics import (
 from app.analytics.models import (
     ExchangeAnalyticsBreakdown,
     ExchangeOrderPerformance,
+    ExchangeProfitabilityBreakdown,
     ExecutionLegMetric,
     ExecutionPerformanceReport,
     ExecutionRates,
@@ -26,10 +27,15 @@ from app.analytics.models import (
     MultiLegExecutionQuality,
     OrderPerformanceMetric,
     PortfolioAnalyticsSnapshot,
+    PortfolioProfitabilityReport,
+    PositionProfitabilitySummary,
     QuantityBreakdown,
+    SideFeeBreakdown,
     SideOrderPerformance,
     SymbolAnalyticsBreakdown,
     SymbolOrderPerformance,
+    SymbolProfitabilityBreakdown,
+    UntrackedInventorySummary,
 )
 from app.analytics.repository import AnalyticsRepository
 from app.data.models import _normalize_utc_timestamp
@@ -566,3 +572,330 @@ class AnalyticsService:
             by_status=MappingProxyType(by_status),
             by_outcome=MappingProxyType(by_outcome),
         )
+
+    def get_portfolio_profitability_report(
+        self,
+        portfolio_id: str,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> PortfolioProfitabilityReport:
+        """Compute a read-only Milestone 7.2 portfolio profitability and P&L report.
+
+        Reuses persisted ``portfolio_positions`` values produced by
+        ``PortfolioLedger`` as the sole source of truth for realized P&L.
+        Never recomputes P&L using a competing formula, never subtracts fees a
+        second time, never combines different currencies, and never fabricates
+        unrealized P&L without reliable market valuations.
+
+        Optional ``since`` / ``until`` UTC filters apply reliably to persisted
+        fill fees via ``fills.filled_at``. Because Schema v1 stores current
+        position snapshots only, realized P&L always reflects the current
+        persisted position state and this limitation is documented explicitly.
+        """
+        period_start = _normalize_utc_timestamp(since) if since is not None else None
+        period_end = _normalize_utc_timestamp(until) if until is not None else None
+        if period_start is not None and period_end is not None and period_start > period_end:
+            raise AnalyticsDataError(
+                f"INVALID_PERIOD: period_start ({period_start.isoformat()}) "
+                f"exceeds period_end ({period_end.isoformat()})."
+            )
+
+        with self._db.read_transaction() as conn:
+            schema_version = self._repo.get_schema_version(conn)
+            if not self._repo.portfolio_exists(conn, portfolio_id):
+                raise PortfolioNotFoundError(
+                    f"PORTFOLIO_NOT_FOUND: portfolio '{portfolio_id}' does not exist."
+                )
+            positions = self._repo.get_positions(conn, portfolio_id)
+            all_fills = self._repo.list_fills_for_analytics(conn, portfolio_id)
+
+        # Validate persisted position invariants before aggregating.
+        for pos in positions:
+            if not pos.exchange_id.strip() or not pos.symbol.strip():
+                raise AnalyticsDataError("INVALID_POSITION: exchange_id and symbol must be non-empty.")
+            if not pos.base_currency.strip() or not pos.quote_currency.strip():
+                raise AnalyticsDataError(
+                    f"INVALID_POSITION: missing currencies on {pos.exchange_id}:{pos.symbol}."
+                )
+            non_neg_fields = (
+                ("quantity", pos.quantity),
+                ("average_entry_price", pos.average_entry_price),
+                ("cost_basis", pos.cost_basis),
+                ("gross_quantity_acquired", pos.gross_quantity_acquired),
+                ("total_buy_fees_base", pos.total_buy_fees_base),
+                ("total_buy_fees_quote_equivalent", pos.total_buy_fees_quote_equivalent),
+                ("untracked_sold_quantity", pos.untracked_sold_quantity),
+            )
+            for fname, val in non_neg_fields:
+                if not val.is_finite() or val < Decimal("0"):
+                    raise AnalyticsDataError(
+                        f"INVALID_POSITION: {fname} must be a finite non-negative Decimal "
+                        f"for {pos.exchange_id}:{pos.symbol}, got {val}."
+                    )
+            if not pos.realized_pnl.is_finite():
+                raise AnalyticsDataError(
+                    f"INVALID_POSITION: realized_pnl must be finite for "
+                    f"{pos.exchange_id}:{pos.symbol}, got {pos.realized_pnl}."
+                )
+
+        # Filter fills by UTC filled_at when reporting period is supplied.
+        fills: list[dict[str, object]] = []
+        for f in all_fills:
+            filled_at: datetime = f["filled_at"]  # type: ignore[assignment]
+            side = str(f["side"]).strip().lower()
+            fee_amt: Decimal = f["fee_amount"]  # type: ignore[assignment]
+            fee_ccy = str(f["fee_currency"]).strip().upper()
+            f_qty: Decimal = f["filled_quantity"]  # type: ignore[assignment]
+            f_price: Decimal = f["fill_price"]  # type: ignore[assignment]
+
+            if side not in {"buy", "sell"}:
+                raise AnalyticsDataError(
+                    f"INVALID_FILL: unsupported side '{side}' on fill '{f['fill_id']}'."
+                )
+            if not fee_ccy:
+                raise AnalyticsDataError(
+                    f"INVALID_FILL: empty fee_currency on fill '{f['fill_id']}'."
+                )
+            if not fee_amt.is_finite() or fee_amt < Decimal("0"):
+                raise AnalyticsDataError(
+                    f"INVALID_FILL: fee_amount must be finite non-negative on fill '{f['fill_id']}', got {fee_amt}."
+                )
+            if not f_qty.is_finite() or f_qty <= Decimal("0"):
+                raise AnalyticsDataError(
+                    f"INVALID_FILL: filled_quantity must be finite positive on fill '{f['fill_id']}', got {f_qty}."
+                )
+            if not f_price.is_finite() or f_price < Decimal("0"):
+                raise AnalyticsDataError(
+                    f"INVALID_FILL: fill_price must be finite non-negative on fill '{f['fill_id']}', got {f_price}."
+                )
+
+            if (period_start is None or filled_at >= period_start) and (
+                period_end is None or filled_at <= period_end
+            ):
+                fills.append(f)
+
+        # Aggregate realized P&L strictly from persisted positions (no currency mixing).
+        total_realized: dict[str, Decimal] = {}
+        ex_realized: dict[str, dict[str, Decimal]] = {}
+        ex_pos_count: dict[str, int] = {}
+        sym_realized: dict[str, dict[str, Decimal]] = {}
+        sym_pos_count: dict[str, int] = {}
+        sym_exchanges: dict[str, set[str]] = {}
+        sym_currencies: dict[str, tuple[str, str]] = {}
+
+        pos_summaries: list[PositionProfitabilitySummary] = []
+        untracked_summaries: list[UntrackedInventorySummary] = []
+        pos_positive = 0
+        pos_negative = 0
+        pos_zero = 0
+        tracked_count = 0
+        untracked_only_count = 0
+        any_unrealized = False
+
+        for pos in positions:
+            ex = pos.exchange_id.strip().lower()
+            sym = pos.symbol.strip().upper()
+            base = pos.base_currency.strip().upper()
+            quote = pos.quote_currency.strip().upper()
+
+            has_tracked = pos.quantity > Decimal("0")
+            has_untracked = pos.untracked_sold_quantity > Decimal("0")
+            if has_tracked:
+                tracked_count += 1
+            elif has_untracked:
+                untracked_only_count += 1
+
+            if pos.realized_pnl > Decimal("0"):
+                pos_positive += 1
+            elif pos.realized_pnl < Decimal("0"):
+                pos_negative += 1
+            else:
+                pos_zero += 1
+
+            if pos.unrealized_pnl is not None:
+                any_unrealized = True
+
+            total_realized[quote] = total_realized.get(quote, Decimal("0")) + pos.realized_pnl
+            ex_realized.setdefault(ex, {})[quote] = (
+                ex_realized.get(ex, {}).get(quote, Decimal("0")) + pos.realized_pnl
+            )
+            ex_pos_count[ex] = ex_pos_count.get(ex, 0) + 1
+
+            sym_realized.setdefault(sym, {})[quote] = (
+                sym_realized.get(sym, {}).get(quote, Decimal("0")) + pos.realized_pnl
+            )
+            sym_pos_count[sym] = sym_pos_count.get(sym, 0) + 1
+            sym_exchanges.setdefault(sym, set()).add(ex)
+            sym_currencies[sym] = (base, quote)
+
+            pos_summaries.append(
+                PositionProfitabilitySummary(
+                    exchange_id=ex,
+                    symbol=sym,
+                    base_currency=base,
+                    quote_currency=quote,
+                    quantity=pos.quantity,
+                    gross_quantity_acquired=pos.gross_quantity_acquired,
+                    average_entry_price=pos.average_entry_price,
+                    cost_basis=pos.cost_basis,
+                    realized_pnl=pos.realized_pnl,
+                    unrealized_pnl=pos.unrealized_pnl,
+                    unrealized_pnl_available=pos.unrealized_pnl is not None,
+                    total_buy_fees_base=pos.total_buy_fees_base,
+                    total_buy_fees_quote_equivalent=pos.total_buy_fees_quote_equivalent,
+                    untracked_sold_quantity=pos.untracked_sold_quantity,
+                    has_tracked_inventory=has_tracked,
+                    has_untracked_sales=has_untracked,
+                    updated_at=pos.updated_at,
+                )
+            )
+
+            if has_untracked:
+                untracked_summaries.append(
+                    UntrackedInventorySummary(
+                        exchange_id=ex,
+                        symbol=sym,
+                        base_currency=base,
+                        quote_currency=quote,
+                        untracked_sold_quantity=pos.untracked_sold_quantity,
+                        has_tracked_inventory=has_tracked,
+                        remaining_tracked_quantity=pos.quantity,
+                        updated_at=pos.updated_at,
+                    )
+                )
+
+        # Aggregate fees strictly by currency (never subtract from realized_pnl).
+        total_fees: dict[str, Decimal] = {}
+        total_buy_fees: dict[str, Decimal] = {}
+        total_sell_fees: dict[str, Decimal] = {}
+        ex_fees: dict[str, dict[str, Decimal]] = {}
+        ex_buy_fees: dict[str, dict[str, Decimal]] = {}
+        ex_sell_fees: dict[str, dict[str, Decimal]] = {}
+        ex_fill_count: dict[str, int] = {}
+        sym_fees: dict[str, dict[str, Decimal]] = {}
+        sym_buy_fees: dict[str, dict[str, Decimal]] = {}
+        sym_sell_fees: dict[str, dict[str, Decimal]] = {}
+        sym_fill_count: dict[str, int] = {}
+        side_fees: dict[str, dict[str, Decimal]] = {}
+        side_fill_count: dict[str, int] = {}
+
+        for f in fills:
+            ex = str(f["exchange_id"]).strip().lower()
+            sym = str(f["symbol"]).strip().upper()
+            side = str(f["side"]).strip().lower()
+            fee_amt = f["fee_amount"]  # type: ignore[assignment]
+            fee_ccy = str(f["fee_currency"]).strip().upper()
+
+            if sym not in sym_currencies:
+                sym_currencies[sym] = parse_spot_symbol(sym)
+            sym_exchanges.setdefault(sym, set()).add(ex)
+
+            total_fees[fee_ccy] = total_fees.get(fee_ccy, Decimal("0")) + fee_amt
+            ex_fees.setdefault(ex, {})[fee_ccy] = ex_fees.get(ex, {}).get(fee_ccy, Decimal("0")) + fee_amt
+            sym_fees.setdefault(sym, {})[fee_ccy] = sym_fees.get(sym, {}).get(fee_ccy, Decimal("0")) + fee_amt
+            side_fees.setdefault(side, {})[fee_ccy] = side_fees.get(side, {}).get(fee_ccy, Decimal("0")) + fee_amt
+
+            ex_fill_count[ex] = ex_fill_count.get(ex, 0) + 1
+            sym_fill_count[sym] = sym_fill_count.get(sym, 0) + 1
+            side_fill_count[side] = side_fill_count.get(side, 0) + 1
+
+            if side == "buy":
+                total_buy_fees[fee_ccy] = total_buy_fees.get(fee_ccy, Decimal("0")) + fee_amt
+                ex_buy_fees.setdefault(ex, {})[fee_ccy] = ex_buy_fees.get(ex, {}).get(fee_ccy, Decimal("0")) + fee_amt
+                sym_buy_fees.setdefault(sym, {})[fee_ccy] = sym_buy_fees.get(sym, {}).get(fee_ccy, Decimal("0")) + fee_amt
+            else:
+                total_sell_fees[fee_ccy] = total_sell_fees.get(fee_ccy, Decimal("0")) + fee_amt
+                ex_sell_fees.setdefault(ex, {})[fee_ccy] = ex_sell_fees.get(ex, {}).get(fee_ccy, Decimal("0")) + fee_amt
+                sym_sell_fees.setdefault(sym, {})[fee_ccy] = sym_sell_fees.get(sym, {}).get(fee_ccy, Decimal("0")) + fee_amt
+
+        all_exchanges = sorted(set(ex_pos_count.keys()) | set(ex_fill_count.keys()))
+        by_exchange = tuple(
+            ExchangeProfitabilityBreakdown(
+                exchange_id=ex,
+                position_count=ex_pos_count.get(ex, 0),
+                fill_count=ex_fill_count.get(ex, 0),
+                realized_pnl_by_currency=MappingProxyType(ex_realized.get(ex, {})),
+                fees_by_currency=MappingProxyType(ex_fees.get(ex, {})),
+                buy_fees_by_currency=MappingProxyType(ex_buy_fees.get(ex, {})),
+                sell_fees_by_currency=MappingProxyType(ex_sell_fees.get(ex, {})),
+            )
+            for ex in all_exchanges
+        )
+
+        all_symbols = sorted(set(sym_pos_count.keys()) | set(sym_fill_count.keys()))
+        by_symbol = tuple(
+            SymbolProfitabilityBreakdown(
+                symbol=sym,
+                base_currency=sym_currencies[sym][0],
+                quote_currency=sym_currencies[sym][1],
+                exchanges=tuple(sorted(sym_exchanges.get(sym, set()))),
+                position_count=sym_pos_count.get(sym, 0),
+                fill_count=sym_fill_count.get(sym, 0),
+                realized_pnl_by_currency=MappingProxyType(sym_realized.get(sym, {})),
+                fees_by_currency=MappingProxyType(sym_fees.get(sym, {})),
+                buy_fees_by_currency=MappingProxyType(sym_buy_fees.get(sym, {})),
+                sell_fees_by_currency=MappingProxyType(sym_sell_fees.get(sym, {})),
+            )
+            for sym in all_symbols
+        )
+
+        by_side_fees = tuple(
+            SideFeeBreakdown(
+                side=side,
+                fill_count=side_fill_count[side],
+                fees_by_currency=MappingProxyType(side_fees.get(side, {})),
+            )
+            for side in sorted(side_fill_count.keys())
+        )
+
+        unrealized_note = (
+            "Persisted unrealized_pnl values are present on at least one position; "
+            "reliability depends on freshness of the valuation snapshot captured during settlement."
+            if any_unrealized
+            else "Unrealized P&L is unavailable because no reliable current market valuation snapshot is persisted."
+        )
+
+        accounting_conventions = (
+            "Realized P&L is read directly from persisted portfolio_positions and uses PortfolioLedger's average-cost convention in each position's quote_currency.",
+            "Buy-side base-currency fees reduce net tracked quantity while cost_basis records quote currency spent, so average_entry_price reflects net breakeven cost without double-counting fees.",
+            "Sell-side quote-currency fees are already deducted from net proceeds inside realized_pnl; reported fee breakdowns must NOT be subtracted again from realized_pnl.",
+            "Sells exceeding tracked spot quantity are recorded in untracked_sold_quantity and excluded from average-cost realized_pnl.",
+        )
+
+        data_limitations = [
+            "Expected arbitrage profit from risk_assessment is NOT reported as realized P&L.",
+            "Unrelated currencies are never aggregated or converted using invented exchange rates.",
+            unrealized_note,
+            "Schema v1 stores current position snapshots only; point-in-time historical position reconstruction is not supported.",
+        ]
+        if period_start is not None or period_end is not None:
+            data_limitations.append(
+                "Reporting period filters apply to fill fees via fills.filled_at; realized P&L reflects current persisted position snapshots."
+            )
+
+        return PortfolioProfitabilityReport(
+            portfolio_id=portfolio_id,
+            schema_version=schema_version,
+            period_start=period_start,
+            period_end=period_end,
+            realized_pnl_by_currency=MappingProxyType(total_realized),
+            fees_by_currency=MappingProxyType(total_fees),
+            buy_fees_by_currency=MappingProxyType(total_buy_fees),
+            sell_fees_by_currency=MappingProxyType(total_sell_fees),
+            positive_pnl_position_count=pos_positive,
+            negative_pnl_position_count=pos_negative,
+            zero_pnl_position_count=pos_zero,
+            tracked_inventory_position_count=tracked_count,
+            untracked_only_position_count=untracked_only_count,
+            positions=tuple(pos_summaries),
+            untracked_inventory=tuple(untracked_summaries),
+            by_exchange=by_exchange,
+            by_symbol=by_symbol,
+            by_side_fees=by_side_fees,
+            unrealized_pnl_available=any_unrealized,
+            unrealized_pnl_note=unrealized_note,
+            accounting_conventions=accounting_conventions,
+            data_limitations=tuple(data_limitations),
+        )
+
