@@ -2,9 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from types import MappingProxyType
 from typing import Any
+
+
+def _freeze_value(value: Any) -> Any:
+    """Recursively convert mutable containers into immutable equivalents."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, (str, bytes)):
+        return value
+    if isinstance(value, bytearray):
+        return bytes(value)
+    if isinstance(value, Sequence):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, AbstractSet):
+        return frozenset(_freeze_value(item) for item in value)
+    return value
 
 
 class AnalyticsError(Exception):
@@ -25,6 +40,6 @@ class AnalyticsDataError(AnalyticsError):
         details: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
-        self.details: MappingProxyType[str, Any] = MappingProxyType(
-            dict(details) if details is not None else {}
+        self.details: MappingProxyType[str, Any] = (
+            _freeze_value(details) if details is not None else MappingProxyType({})
         )

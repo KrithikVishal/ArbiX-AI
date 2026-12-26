@@ -623,3 +623,487 @@ def test_duplicate_raw_initial_balance_and_tampered_balance_rejected(tmp_path: P
     with pytest.raises(AnalyticsDataError, match="BALANCE_RECONCILIATION_FAILED") as exc_info:
         AnalyticsService(db2).get_historical_balance_report("pf-std")
     assert "binance:USDT" in exc_info.value.details["balance_keys"]
+
+
+# ---------------------------------------------------------------------------
+# Milestone 7.3.1.1 — Deep immutability & integrity test hardening
+# ---------------------------------------------------------------------------
+
+
+def test_analytics_data_error_details_deeply_immutable() -> None:
+    inner_map = {"diff": Decimal("-10.50"), "count": 2}
+    inner_list = ["fill-1", {"nested_key": "value"}]
+    inner_set = {"binance:USDT", "kraken:BTC"}
+    raw_details = {
+        "flag": True,
+        "missing": None,
+        "code": "TEST_CODE",
+        "map": inner_map,
+        "items": inner_list,
+        "keys": inner_set,
+    }
+    exc = AnalyticsDataError("boom", details=raw_details)
+
+    # Outer mapping immutable
+    assert isinstance(exc.details, MappingProxyType)
+    with pytest.raises(TypeError):
+        exc.details["extra"] = "nope"  # type: ignore[index]
+
+    # Nested mapping immutable
+    assert isinstance(exc.details["map"], MappingProxyType)
+    with pytest.raises(TypeError):
+        exc.details["map"]["diff"] = Decimal("0")
+
+    # Nested list frozen to tuple (including nested dict inside list)
+    assert isinstance(exc.details["items"], tuple)
+    assert isinstance(exc.details["items"][1], MappingProxyType)
+    with pytest.raises(TypeError):
+        exc.details["items"][1]["nested_key"] = "mutated"
+
+    # Nested set frozen to frozenset
+    assert isinstance(exc.details["keys"], frozenset)
+
+    # Immutable scalars preserved
+    assert exc.details["flag"] is True
+    assert exc.details["missing"] is None
+    assert exc.details["code"] == "TEST_CODE"
+    assert exc.details["map"]["diff"] == Decimal("-10.50")
+    assert exc.details["map"]["count"] == 2
+
+    # Mutating original caller containers does NOT affect exception details
+    raw_details["code"] = "CHANGED"
+    inner_map["diff"] = Decimal("999")
+    inner_list.append("new-item")
+    inner_set.add("coinbase:ETH")
+    assert exc.details["code"] == "TEST_CODE"
+    assert exc.details["map"]["diff"] == Decimal("-10.50")
+    assert len(exc.details["items"]) == 2
+    assert "coinbase:ETH" not in exc.details["keys"]
+
+
+def test_canonical_fill_order_within_single_execution_uses_fills_rowid(tmp_path: Path) -> None:
+    """Case A: Multiple fills in one execution with timestamps/IDs disagreeing with insertion order."""
+    db, svc, _ = _init_db(tmp_path)
+    ledger = PortfolioLedger("pf-mfill", {"binance": {"USDT": Decimal("200000")}}, created_at=T0)
+    svc.save_initial_portfolio(ledger)
+
+    # Order 1 (buy) & Order 2 (sell) in the SAME execution.
+    # Fill 1 (inserted first, lower rowid): fill_id='z-buy', filled_at LATER than sell!
+    # Fill 2 (inserted second, higher rowid): fill_id='a-sell', filled_at EARLIER than buy!
+    t_buy = T0 + timedelta(minutes=10)
+    t_sell = T0 + timedelta(minutes=2)
+    o_buy = PaperOrder(
+        order_id="o-buy",
+        opportunity_id="opp-multi",
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        side="buy",
+        order_type="market",
+        requested_quantity=Decimal("1"),
+        status="filled",
+        created_at=T0 + timedelta(minutes=1),
+        updated_at=t_buy,
+    )
+    o_sell = PaperOrder(
+        order_id="o-sell",
+        opportunity_id="opp-multi",
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        side="sell",
+        order_type="market",
+        requested_quantity=Decimal("1"),
+        status="filled",
+        created_at=T0 + timedelta(minutes=1),
+        updated_at=t_buy,
+    )
+    f_buy = PaperFill(
+        fill_id="z-buy",
+        order_id="o-buy",
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        side="buy",
+        filled_quantity=Decimal("1"),
+        fill_price=Decimal("40000"),
+        fee_amount=Decimal("0"),
+        fee_currency="BTC",
+        filled_at=t_buy,
+    )
+    f_sell = PaperFill(
+        fill_id="a-sell",
+        order_id="o-sell",
+        exchange_id="binance",
+        symbol="BTC/USDT",
+        side="sell",
+        filled_quantity=Decimal("1"),
+        fill_price=Decimal("55000"),
+        fee_amount=Decimal("0"),
+        fee_currency="USDT",
+        filled_at=t_sell,
+    )
+    exec_multi = PaperExecution(
+        execution_id="exec-multi",
+        opportunity_id="opp-multi",
+        risk_assessment=_approved_risk(T0 + timedelta(minutes=1)),
+        orders=(o_buy, o_sell),
+        fills=(f_buy, f_sell),
+        status="completed",
+        started_at=T0 + timedelta(minutes=1),
+        completed_at=t_buy,
+    )
+    _persist_exec(svc, ledger, exec_multi, timestamp=T0 + timedelta(minutes=1))
+
+    rep = AnalyticsService(db).get_historical_balance_report("pf-mfill")
+    assert rep.reconciliation.reconciled is True
+    assert rep.reconciliation.realized_pnl_adjustments_matched is True
+    usdt = {m.currency: m for m in rep.movements_by_currency}["USDT"]
+    assert usdt.realized_pnl_memo == Decimal("15000")
+
+
+def test_cross_portfolio_existing_execution_reference_rejected(tmp_path: Path) -> None:
+    """Case B: Fill in target portfolio referencing an actual execution in another portfolio."""
+    import sqlite3
+
+    db, svc, db_path, _ = _build_standard_portfolio(tmp_path)
+    other_ledger = PortfolioLedger("pf-other", {"binance": {"USDT": Decimal("100000")}}, created_at=T0)
+    svc.save_initial_portfolio(other_ledger)
+    foreign_exec = _make_execution(
+        "exec-foreign",
+        order_id="ord-foreign",
+        fill_id="fill-foreign",
+        side="buy",
+        qty="0.1",
+        price="50000",
+        fee="0",
+        fee_ccy="BTC",
+        started_at=T0 + timedelta(minutes=5),
+    )
+    _persist_exec(svc, other_ledger, foreign_exec, timestamp=T0 + timedelta(minutes=5))
+
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        raw_conn.execute("PRAGMA foreign_keys = OFF;")
+        raw_conn.execute("UPDATE fills SET execution_id = 'exec-foreign' WHERE fill_id = 'fill-1';")
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    with pytest.raises(AnalyticsDataError, match="FILL_EXECUTION_MISMATCH") as exc_info:
+        AnalyticsService(db).get_historical_balance_report("pf-std")
+    assert "fill-1" in exc_info.value.details["fill_ids"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "debit_amount",
+        "credit_amount",
+        "fee_amount",
+        "fee_currency",
+        "missing_fee_entry",
+        "unexpected_fee_for_zero_fee_fill",
+    ],
+)
+def test_exact_trade_ledger_signature_corruptions(tmp_path: Path, case: str) -> None:
+    """Case C: Independent corruptions of trade debit, credit, and fee ledger signatures."""
+    if case == "unexpected_fee_for_zero_fee_fill":
+        db, svc, _ = _init_db(tmp_path / case)
+        ledger = PortfolioLedger("pf-zf", {"binance": {"USDT": Decimal("100000")}}, created_at=T0)
+        svc.save_initial_portfolio(ledger)
+        e_zf = _make_execution(
+            "exec-zf",
+            order_id="ord-zf",
+            fill_id="fill-zf",
+            side="buy",
+            qty="1",
+            price="50000",
+            fee="0",
+            fee_ccy="BTC",
+            started_at=T0 + timedelta(minutes=1),
+        )
+        _persist_exec(svc, ledger, e_zf, timestamp=T0 + timedelta(minutes=1))
+        # Append an unexpected fee entry for fill-zf and keep entry_seq in sync
+        with db.transaction() as conn:
+            next_seq = conn.execute(
+                "SELECT entry_seq FROM portfolios WHERE portfolio_id = 'pf-zf';"
+            ).fetchone()["entry_seq"]
+            conn.execute(
+                """
+                INSERT INTO ledger_entries (
+                    entry_id, portfolio_id, seq_index, execution_id, order_id, fill_id,
+                    exchange_id, currency, entry_type, amount, timestamp, description
+                ) VALUES (?, 'pf-zf', ?, 'exec-zf', 'ord-zf', 'fill-zf',
+                          'binance', 'BTC', 'fee', '-0.001', ?, 'bogus fee');
+                """,
+                (f"pf-zf-entry-{next_seq + 1}", next_seq, (T0 + timedelta(minutes=1)).isoformat()),
+            )
+            conn.execute("UPDATE portfolios SET entry_seq = ? WHERE portfolio_id = 'pf-zf';", (next_seq + 1,))
+        with pytest.raises(AnalyticsDataError, match="FILL_LEDGER_MISMATCH"):
+            AnalyticsService(db).get_historical_balance_report("pf-zf")
+        return
+
+    db, _, _, _ = _build_standard_portfolio(tmp_path / case)
+    with db.transaction() as conn:
+        if case == "debit_amount":
+            conn.execute(
+                "UPDATE ledger_entries SET amount = '-59999' "
+                "WHERE portfolio_id = 'pf-std' AND entry_type = 'trade_debit' AND fill_id = 'fill-1';"
+            )
+        elif case == "credit_amount":
+            conn.execute(
+                "UPDATE ledger_entries SET amount = '1.1' "
+                "WHERE portfolio_id = 'pf-std' AND entry_type = 'trade_credit' AND fill_id = 'fill-1';"
+            )
+        elif case == "fee_amount":
+            conn.execute(
+                "UPDATE ledger_entries SET amount = '-0.002' "
+                "WHERE portfolio_id = 'pf-std' AND entry_type = 'fee' AND fill_id = 'fill-1';"
+            )
+        elif case == "fee_currency":
+            conn.execute(
+                "UPDATE ledger_entries SET currency = 'USDT' "
+                "WHERE portfolio_id = 'pf-std' AND entry_type = 'fee' AND fill_id = 'fill-1';"
+            )
+        elif case == "missing_fee_entry":
+            # Delete fee entry and reindex seq_index + entry_id + entry_seq cleanly
+            conn.execute(
+                "DELETE FROM ledger_entries WHERE portfolio_id = 'pf-std' AND entry_type = 'fee' AND fill_id = 'fill-1';"
+            )
+            rows = conn.execute(
+                "SELECT entry_id FROM ledger_entries WHERE portfolio_id = 'pf-std' ORDER BY seq_index ASC;"
+            ).fetchall()
+            for i, r in enumerate(rows):
+                conn.execute(
+                    "UPDATE ledger_entries SET seq_index = ?, entry_id = ? WHERE entry_id = ?;",
+                    (i, f"pf-std-entry-tmp-{i + 1}", r["entry_id"]),
+                )
+            for i in range(len(rows)):
+                conn.execute(
+                    "UPDATE ledger_entries SET entry_id = ? WHERE entry_id = ?;",
+                    (f"pf-std-entry-{i + 1}", f"pf-std-entry-tmp-{i + 1}"),
+                )
+            conn.execute("UPDATE portfolios SET entry_seq = ? WHERE portfolio_id = 'pf-std';", (len(rows),))
+
+    with pytest.raises(AnalyticsDataError, match="FILL_LEDGER_MISMATCH"):
+        AnalyticsService(db).get_historical_balance_report("pf-std")
+
+
+def test_settled_fill_coverage_missing_unexpected_and_pk_constraint(tmp_path: Path) -> None:
+    """Case D: Missing settled fill, unexpected settled fill, and PK duplicate limitation."""
+    import sqlite3
+
+    db1, _, _, _ = _build_standard_portfolio(tmp_path / "s1")
+    with db1.transaction() as conn:
+        conn.execute(
+            "DELETE FROM portfolio_settled_fills WHERE portfolio_id = 'pf-std' AND fill_id = 'fill-1';"
+        )
+    with pytest.raises(AnalyticsDataError, match="FILL_LEDGER_MISMATCH") as exc1:
+        AnalyticsService(db1).get_historical_balance_report("pf-std")
+    assert "fill-1" in exc1.value.details["missing"]
+
+    db2, _, _, _ = _build_standard_portfolio(tmp_path / "s2")
+    with db2.transaction() as conn:
+        conn.execute(
+            "INSERT INTO portfolio_settled_fills (portfolio_id, fill_id) VALUES ('pf-std', 'fill-ghost');"
+        )
+    with pytest.raises(AnalyticsDataError, match="FILL_LEDGER_MISMATCH") as exc2:
+        AnalyticsService(db2).get_historical_balance_report("pf-std")
+    assert "fill-ghost" in exc2.value.details["unexpected"]
+
+    # Schema v1 defines PRIMARY KEY (portfolio_id, fill_id) on portfolio_settled_fills,
+    # so direct duplicate insertion is rejected by SQLite itself.
+    with pytest.raises(sqlite3.IntegrityError):
+        with db2.transaction() as conn:
+            conn.execute(
+                "INSERT INTO portfolio_settled_fills (portfolio_id, fill_id) VALUES ('pf-std', 'fill-1');"
+            )
+
+
+def test_fill_to_order_execution_id_mismatch_with_existing_exec(tmp_path: Path) -> None:
+    """Case E: Fill references an existing execution_id in the SAME portfolio that differs from its order."""
+    db, _, _, _ = _build_standard_portfolio(tmp_path)
+    # exec-2 exists in pf-std, but fill-1's order (ord-1) belongs to exec-1
+    with db.transaction() as conn:
+        conn.execute("UPDATE fills SET execution_id = 'exec-2' WHERE fill_id = 'fill-1';")
+    with pytest.raises(AnalyticsDataError, match="FILL_ORDER_MISMATCH") as exc_info:
+        AnalyticsService(db).get_historical_balance_report("pf-std")
+    assert "fill-1" in exc_info.value.details["fill_ids"]
+    assert "ord-1" in exc_info.value.details["order_ids"]
+
+
+def test_reservation_integrity_multiple_orders_and_corruptions(tmp_path: Path) -> None:
+    """Case F: Multiple simultaneous reservations + attribution/release corruption checks."""
+    db, svc, _ = _init_db(tmp_path / "r_ok")
+    ledger = PortfolioLedger("pf-mres", {"binance": {"USDT": Decimal("100000")}}, created_at=T0)
+    svc.save_initial_portfolio(ledger)
+    e1 = _make_execution(
+        "exec-r1",
+        order_id="ord-r1",
+        fill_id="fill-r1",
+        side="buy",
+        qty="0.5",
+        price="50000",
+        fee="0",
+        fee_ccy="BTC",
+        started_at=T0 + timedelta(minutes=1),
+    )
+    e2 = _make_execution(
+        "exec-r2",
+        order_id="ord-r2",
+        fill_id="fill-r2",
+        side="buy",
+        qty="0.5",
+        price="50000",
+        fee="0",
+        fee_ccy="BTC",
+        started_at=T0 + timedelta(minutes=2),
+    )
+    cand = PortfolioLedger("pf-mres", {}, created_at=T0)
+    cand.apply_internal_state(ledger.export_internal_state())
+    cand.reserve_for_order(e1.orders[0], estimated_price=Decimal("50000"), fee_rate=Decimal("0"), execution_id="exec-r1", timestamp=T0 + timedelta(minutes=1))
+    cand.reserve_for_order(e2.orders[0], estimated_price=Decimal("50000"), fee_rate=Decimal("0"), execution_id="exec-r2", timestamp=T0 + timedelta(minutes=2))
+    cand.settle_execution(e1, timestamp=T0 + timedelta(minutes=3))
+    svc.persist_execution_with_candidate(live_ledger=ledger, candidate_ledger=cand, execution=e1)
+    # Persist the in-flight execution/order metadata for ord-r2 so its active reservation is attributed.
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO executions (
+                portfolio_id, execution_id, opportunity_id, status, outcome,
+                has_residual_exposure, started_at, completed_at,
+                failure_reasons_json, risk_assessment_json, payload_digest, created_at
+            ) VALUES ('pf-mres', 'exec-r2', 'opp-exec-r2', 'pending', 'pending', 0, ?, NULL, '[]', '{}', 'digest-exec-r2', ?);
+            """,
+            ((T0 + timedelta(minutes=2)).isoformat(), (T0 + timedelta(minutes=2)).isoformat()),
+        )
+        conn.execute(
+            """
+            INSERT INTO orders (
+                order_id, portfolio_id, execution_id, opportunity_id, exchange_id,
+                symbol, side, order_type, requested_quantity, status, created_at, updated_at
+            ) VALUES ('ord-r2', 'pf-mres', 'exec-r2', 'opp-exec-r2', 'binance',
+                      'BTC/USDT', 'buy', 'market', '0.5', 'pending', ?, ?);
+            """,
+            ((T0 + timedelta(minutes=2)).isoformat(), (T0 + timedelta(minutes=2)).isoformat()),
+        )
+
+    rep = AnalyticsService(db).get_historical_balance_report("pf-mres")
+    assert rep.reconciliation.reservations_matched is True
+    assert len(rep.reconciliation.reservation_entries) == 1
+    assert rep.reconciliation.reservation_entries[0].order_id == "ord-r2"
+    assert rep.reconciliation.reservation_entries[0].reconstructed_amount == Decimal("25000")
+
+    # 1) Excessive release amount (> outstanding)
+    db_exc, _, _ = _init_db(tmp_path / "r_exc")[:3]
+    l_exc = PortfolioLedger("pf-rexc", {"binance": {"USDT": Decimal("100000")}}, created_at=T0)
+    svc_exc = PersistenceService(db_exc)
+    svc_exc.save_initial_portfolio(l_exc)
+    _persist_exec(svc_exc, l_exc, e1, timestamp=T0 + timedelta(minutes=1), reserve_params=(Decimal("50000"), Decimal("0")))
+    with db_exc.transaction() as conn:
+        conn.execute(
+            "UPDATE ledger_entries SET amount = '99999' "
+            "WHERE portfolio_id = 'pf-rexc' AND entry_type = 'release_reservation';"
+        )
+    with pytest.raises(AnalyticsDataError, match="INVALID_RESERVATION_TRANSITION") as ex_info:
+        AnalyticsService(db_exc).get_historical_balance_report("pf-rexc")
+    assert "ord-r1" in ex_info.value.details["order_ids"]
+
+    # 2) Incorrect reservation execution_id
+    db_exec_id, svc_eid, _ = _init_db(tmp_path / "r_eid")
+    l_eid = PortfolioLedger("pf-reid", {"binance": {"USDT": Decimal("100000")}}, created_at=T0)
+    svc_eid.save_initial_portfolio(l_eid)
+    _persist_exec(svc_eid, l_eid, e1, timestamp=T0 + timedelta(minutes=1), reserve_params=(Decimal("50000"), Decimal("0")))
+    with db_exec_id.transaction() as conn:
+        conn.execute(
+            "UPDATE ledger_entries SET execution_id = 'wrong-exec' "
+            "WHERE portfolio_id = 'pf-reid' AND entry_type = 'reserve';"
+        )
+    with pytest.raises(AnalyticsDataError, match="RESERVATION_ORDER_MISMATCH"):
+        AnalyticsService(db_exec_id).get_historical_balance_report("pf-reid")
+
+    # 3) Incorrect reservation exchange_id
+    db_ex, svc_ex, _ = _init_db(tmp_path / "r_ex")
+    l_ex = PortfolioLedger("pf-rex", {"binance": {"USDT": Decimal("100000")}}, created_at=T0)
+    svc_ex.save_initial_portfolio(l_ex)
+    _persist_exec(svc_ex, l_ex, e1, timestamp=T0 + timedelta(minutes=1), reserve_params=(Decimal("50000"), Decimal("0")))
+    with db_ex.transaction() as conn:
+        conn.execute(
+            "UPDATE ledger_entries SET exchange_id = 'kraken' "
+            "WHERE portfolio_id = 'pf-rex' AND entry_type = 'reserve';"
+        )
+    with pytest.raises(AnalyticsDataError, match="RESERVATION_ORDER_MISMATCH"):
+        AnalyticsService(db_ex).get_historical_balance_report("pf-rex")
+
+    # 4) Unknown reservation order_id
+    db_uo, svc_uo, _ = _init_db(tmp_path / "r_uo")
+    l_uo = PortfolioLedger("pf-ruo", {"binance": {"USDT": Decimal("100000")}}, created_at=T0)
+    svc_uo.save_initial_portfolio(l_uo)
+    _persist_exec(svc_uo, l_uo, e1, timestamp=T0 + timedelta(minutes=1), reserve_params=(Decimal("50000"), Decimal("0")))
+    with db_uo.transaction() as conn:
+        conn.execute(
+            "UPDATE ledger_entries SET order_id = 'unknown-order' "
+            "WHERE portfolio_id = 'pf-ruo' AND entry_type = 'reserve';"
+        )
+    with pytest.raises(AnalyticsDataError, match="RESERVATION_ORDER_MISMATCH"):
+        AnalyticsService(db_uo).get_historical_balance_report("pf-ruo")
+
+    # 5) Incorrect release attribution (wrong execution_id on release_reservation)
+    db_rel, svc_rel, _ = _init_db(tmp_path / "r_rel")
+    l_rel = PortfolioLedger("pf-rrel", {"binance": {"USDT": Decimal("100000")}}, created_at=T0)
+    svc_rel.save_initial_portfolio(l_rel)
+    _persist_exec(svc_rel, l_rel, e1, timestamp=T0 + timedelta(minutes=1), reserve_params=(Decimal("50000"), Decimal("0")))
+    with db_rel.transaction() as conn:
+        conn.execute(
+            "UPDATE ledger_entries SET execution_id = 'wrong-release-exec' "
+            "WHERE portfolio_id = 'pf-rrel' AND entry_type = 'release_reservation';"
+        )
+    with pytest.raises(AnalyticsDataError, match="RESERVATION_ORDER_MISMATCH"):
+        AnalyticsService(db_rel).get_historical_balance_report("pf-rrel")
+
+
+def test_balance_record_validation_duplicates_negative_and_noncanonical(tmp_path: Path) -> None:
+    """Case G: Duplicate normalized current balances, negative initial, noncanonical/empty IDs."""
+    # 1) Duplicate normalized current balance keys
+    db1, _, _, _ = _build_standard_portfolio(tmp_path / "b1")
+    with db1.transaction() as conn:
+        conn.execute(
+            "INSERT INTO portfolio_balances (portfolio_id, exchange_id, currency, total, available, reserved, updated_at) "
+            "VALUES ('pf-std', 'Binance', 'USDT', '100', '100', '0', ?);",
+            (T0.isoformat(),),
+        )
+    with pytest.raises(AnalyticsDataError, match="INVALID_BALANCE_RECORD"):
+        AnalyticsService(db1).get_historical_balance_report("pf-std")
+
+    # 2) Negative initial allocation
+    db2, _, _ = _init_db(tmp_path / "b2")
+    _seed_empty_portfolio(db2, "pf-neg")
+    with db2.transaction() as conn:
+        conn.execute(
+            "INSERT INTO portfolio_initial_balances (portfolio_id, exchange_id, currency, amount) "
+            "VALUES ('pf-neg', 'binance', 'USDT', '-50');"
+        )
+    with pytest.raises(AnalyticsDataError, match="INVALID_INITIAL_BALANCE"):
+        AnalyticsService(db2).get_historical_balance_report("pf-neg")
+
+    # 3) Noncanonical exchange identifier in initial balance
+    db3, _, _ = _init_db(tmp_path / "b3")
+    _seed_empty_portfolio(db3, "pf-nc")
+    with db3.transaction() as conn:
+        conn.execute(
+            "INSERT INTO portfolio_initial_balances (portfolio_id, exchange_id, currency, amount) "
+            "VALUES ('pf-nc', 'Binance', 'USDT', '100');"
+        )
+    with pytest.raises(AnalyticsDataError, match="INVALID_INITIAL_BALANCE"):
+        AnalyticsService(db3).get_historical_balance_report("pf-nc")
+
+    # 4) Empty currency identifier in current balance
+    db4, _, _ = _init_db(tmp_path / "b4")
+    _seed_empty_portfolio(db4, "pf-ec")
+    with db4.transaction() as conn:
+        conn.execute(
+            "INSERT INTO portfolio_balances (portfolio_id, exchange_id, currency, total, available, reserved, updated_at) "
+            "VALUES ('pf-ec', 'binance', '', '0', '0', '0', ?);",
+            (T0.isoformat(),),
+        )
+    with pytest.raises(AnalyticsDataError, match="INVALID_BALANCE_RECORD"):
+        AnalyticsService(db4).get_historical_balance_report("pf-ec")
+
