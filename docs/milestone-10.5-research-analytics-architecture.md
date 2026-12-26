@@ -120,11 +120,20 @@ All monetary math uses exact finite `Decimal` (rejecting `bool`, `float`, `NaN`,
 | Metric | Formula | Unit | Source Data | Status / Caveat |
 |---|---|---|---|---|
 | **Success / Rejection Rates** | `executions_persisted / executions_attempted`; `executions_rejected / executions_attempted` | fraction | `ReplayRunResult` | `None` when `executions_attempted == 0`. |
-| **Realized vs. Expected Profitability** | `exec_realized_pnl - evaluated_net_profit` | `quote_currency` | `executions.risk_assessment_json` + `ledger_entries` | `unavailable` if `evaluated_net_profit` is absent/null or execution is not closed. |
+| **Realized vs. Expected Profitability** | — (not subtracted by default) | `RiskAssessment.currency` (separate display only) | `executions.risk_assessment_json` (`evaluated_net_profit`) + `ledger_entries` (`realized_pnl_adjustment`) | **Default:** `status="unavailable"`, `value=None` (`INCOMPARABLE_ACCOUNTING_BASIS`). See verified semantics below. |
 | **Fee Impact (% of Gross / Notional)** | `total_fees_quote / gross_pnl * 100` (if `gross_pnl > 0`); `total_fees_quote / executed_notional * 100` | `%` | `fee_conversion_records` + `SymbolAnalyticsBreakdown` | Warns if `fee_conversion_records_truncated is True`. |
 | **Fee-Currency Breakdown** | Native sum by `(exchange_id, fee_currency)` and quote sum by `source` | native & `quote_currency` | `PortfolioProfitabilityReport` + `fee_conversion_records` | Never sums distinct native currencies together. |
 | **Slippage / Price Deviation** | — | — | Not in Schema v1 | Always `status="unavailable"`, `value=None` (approved decision; no sidecar). |
 | **Order & Fill Statistics** | Reused verbatim from `ExecutionPerformanceReport` | counts / ratios / `seconds` | `AnalyticsService` | Zero duplicated calculation. |
+
+**Verified `evaluated_net_profit` vs. `realized_pnl_adjustment` Semantics:**
+1. **Exact persisted field & path:** Table `executions`, column `risk_assessment_json` (`app/database/schema.py:101`), serialized from `RiskAssessment.evaluated_net_profit: Decimal | None` (`app/risk/models.py:71`), deserialized via `RiskAssessment.model_validate_json()` (`app/database/repositories/execution_repository.py:252`), and read-only by `app/analyst/data_access.py:212-285`.
+2. **Meaning, currency & fee semantics:** `RiskEngine.evaluate()` (`app/risk/engine.py:92, 189`) copies `opportunity.net_profit` verbatim into `evaluated_net_profit` (validated finite `Decimal` in `RiskPolicy.currency == opp_currency`). It represents the **whole-opportunity estimated profit, net of estimated taker fees**, at pre-trade risk-check time.
+3. **Why subtraction is invalid in general:** `ledger_entries.realized_pnl_adjustment` (`app/trading/portfolio.py:955-1005`) is emitted **per sell fill that reduces tracked average-cost inventory** in that symbol's quote currency — NOT once per whole arbitrage execution:
+   - Selling pre-existing **untracked** inventory emits zero `realized_pnl_adjustment` entries even when `evaluated_net_profit > 0`.
+   - Partial fills, buy-only fills, or multi-leg cycles do not align with whole-opportunity `evaluated_net_profit`.
+   - Accounting currency mismatch occurs whenever a ledger entry's quote currency differs from `RiskAssessment.currency`.
+4. **Required behavior:** Report `realized_vs_expected_profitability` as `status="unavailable"`, `value=None` with reason `"INCOMPARABLE_ACCOUNTING_BASIS"`. `evaluated_net_profit` and `exec_realized_pnl` may be shown side-by-side in separate labeled fields (preserving their respective currencies), never subtracted unless the execution is proven to have matching currency, completed status, zero untracked inventory sold, zero residual exposure, and verified complete round-trip attribution.
 
 ### 4.3 Inventory Valuation (Correction 2)
 
@@ -204,7 +213,7 @@ Full `ResearchReport` objects contain legitimate nondeterministic operational me
 Instead, every `ResearchReport` is split cleanly into two top-level sections:
 
 1. **`payload: CanonicalResearchPayload` (hashed by `report_sha256`):**
-   - Strictly deterministic financial/research data: `replay_spec_id`, `dataset_manifest_sha256`, `financial_output_digest`, `performance_summary`, `execution_summary`, `exposure_and_capital_summary`, `breakdowns`, `robustness_summary`, `data_availability_matrix`, and canonical `warnings` (sorted).
+   - Strictly deterministic financial/research inputs and outputs needed to reproduce every metric: `replay_spec_id`, `dataset_manifest_sha256`, `financial_output_digest`, `backtest_input_summary` (canonical config digest/parameters when sourced from `BacktestResult`), `validation_input_summary` (`mode`, window boundaries, `purge_gap_seconds`, `test_period_isolated`, and parameter-grid summary when sourced from `ValidationReport`), `performance_summary`, `execution_summary`, `exposure_and_capital_summary`, `breakdowns`, `robustness_summary`, `data_availability_matrix`, and canonical `warnings` (sorted).
    - **Digest rule:** Canonical JSON (`sort_keys=True`, `separators=(",", ":")`, `allow_nan=False`), `Decimal` formatted without `-0` or exponent drift, `datetime` as UTC ISO-8601 `+00:00`, hashed with SHA-256.
    - **Reproducibility claim:** Identical `CanonicalResearchPayload` inputs produce **identical `report_sha256`**, even across different run times or host paths.
 2. **`provenance: OperationalProvenance` (EXCLUDED from `report_sha256`):**
