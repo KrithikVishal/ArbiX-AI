@@ -469,7 +469,7 @@ def test_multileg_quality_breakdowns_and_zero_quantity(tmp_path: Path) -> None:
     assert part.legs_available is True
     assert part.partially_filled_leg_count == 2
     assert part.all_legs_filled is False
-    assert part.has_mixed_leg_fills is True
+    assert part.has_mixed_leg_fills is False
     assert part.least_filled_leg is not None
     assert part.least_filled_leg.order_id == "ord-b1"
     assert part.least_filled_leg.fill_ratio == Decimal("0.25")
@@ -536,3 +536,86 @@ def test_time_window_immutability_and_read_only_db(tmp_path: Path) -> None:
 
     # Database bytes unchanged (strictly read-only)
     assert db_path.read_bytes() == before_bytes
+
+
+def test_multileg_has_mixed_leg_fills_classification_matrix(tmp_path: Path) -> None:
+    """Milestone 7.1.1 regression matrix for all 8 has_mixed_leg_fills cases."""
+    db, _ = _setup_db(tmp_path)
+
+    # 1. One partially filled leg -> False
+    _insert_execution(db, execution_id="case-1-single-partial", status="partially_executed", outcome="partial_with_exposure", has_residual_exposure=True, started_at=BASE_TS)
+    _insert_order(db, order_id="c1-o1", execution_id="case-1-single-partial", requested_quantity="1.0", status="partially_filled")
+    _insert_fill(db, fill_id="c1-f1", order_id="c1-o1", execution_id="case-1-single-partial", filled_quantity="0.4")
+
+    # 2. Two partially filled legs -> False
+    _insert_execution(db, execution_id="case-2-two-partial", status="partially_executed", outcome="partial_with_exposure", has_residual_exposure=True, started_at=BASE_TS + timedelta(seconds=1))
+    _insert_order(db, order_id="c2-o1", execution_id="case-2-two-partial", exchange_id="binance", requested_quantity="1.0", status="partially_filled")
+    _insert_fill(db, fill_id="c2-f1", order_id="c2-o1", execution_id="case-2-two-partial", exchange_id="binance", filled_quantity="0.2")
+    _insert_order(db, order_id="c2-o2", execution_id="case-2-two-partial", exchange_id="kraken", side="sell", requested_quantity="1.0", status="partially_filled")
+    _insert_fill(db, fill_id="c2-f2", order_id="c2-o2", execution_id="case-2-two-partial", exchange_id="kraken", side="sell", filled_quantity="0.8")
+
+    # 3. Two fully filled legs -> False
+    _insert_execution(db, execution_id="case-3-two-filled", status="completed", outcome="completed", started_at=BASE_TS + timedelta(seconds=2), completed_at=BASE_TS + timedelta(seconds=3))
+    _insert_order(db, order_id="c3-o1", execution_id="case-3-two-filled", exchange_id="binance", requested_quantity="1.0", status="filled")
+    _insert_fill(db, fill_id="c3-f1", order_id="c3-o1", execution_id="case-3-two-filled", exchange_id="binance", filled_quantity="1.0")
+    _insert_order(db, order_id="c3-o2", execution_id="case-3-two-filled", exchange_id="kraken", side="sell", requested_quantity="1.0", status="filled")
+    _insert_fill(db, fill_id="c3-f2", order_id="c3-o2", execution_id="case-3-two-filled", exchange_id="kraken", side="sell", filled_quantity="1.0")
+
+    # 4. Two unfilled legs -> False
+    _insert_execution(db, execution_id="case-4-two-unfilled", status="failed", outcome="failed_no_fills", started_at=BASE_TS + timedelta(seconds=4), completed_at=BASE_TS + timedelta(seconds=5))
+    _insert_order(db, order_id="c4-o1", execution_id="case-4-two-unfilled", exchange_id="binance", requested_quantity="1.0", status="rejected")
+    _insert_order(db, order_id="c4-o2", execution_id="case-4-two-unfilled", exchange_id="kraken", side="sell", requested_quantity="0", status="rejected")
+
+    # 5. One fully filled + one unfilled leg -> True
+    _insert_execution(db, execution_id="case-5-filled-unfilled", status="partially_executed", outcome="partial_with_exposure", has_residual_exposure=True, started_at=BASE_TS + timedelta(seconds=6))
+    _insert_order(db, order_id="c5-o1", execution_id="case-5-filled-unfilled", exchange_id="binance", requested_quantity="1.0", status="filled")
+    _insert_fill(db, fill_id="c5-f1", order_id="c5-o1", execution_id="case-5-filled-unfilled", exchange_id="binance", filled_quantity="1.0")
+    _insert_order(db, order_id="c5-o2", execution_id="case-5-filled-unfilled", exchange_id="kraken", side="sell", requested_quantity="1.0", status="rejected")
+
+    # 6. One fully filled + one partially filled leg -> True
+    _insert_execution(db, execution_id="case-6-filled-partial", status="partially_executed", outcome="partial_with_exposure", has_residual_exposure=True, started_at=BASE_TS + timedelta(seconds=7))
+    _insert_order(db, order_id="c6-o1", execution_id="case-6-filled-partial", exchange_id="binance", requested_quantity="1.0", status="filled")
+    _insert_fill(db, fill_id="c6-f1", order_id="c6-o1", execution_id="case-6-filled-partial", exchange_id="binance", filled_quantity="1.0")
+    _insert_order(db, order_id="c6-o2", execution_id="case-6-filled-partial", exchange_id="kraken", side="sell", requested_quantity="1.0", status="partially_filled")
+    _insert_fill(db, fill_id="c6-f2", order_id="c6-o2", execution_id="case-6-filled-partial", exchange_id="kraken", side="sell", filled_quantity="0.5")
+
+    # 7. One partially filled + one unfilled leg -> True
+    _insert_execution(db, execution_id="case-7-partial-unfilled", status="partially_executed", outcome="partial_with_exposure", has_residual_exposure=True, started_at=BASE_TS + timedelta(seconds=8))
+    _insert_order(db, order_id="c7-o1", execution_id="case-7-partial-unfilled", exchange_id="binance", requested_quantity="1.0", status="partially_filled")
+    _insert_fill(db, fill_id="c7-f1", order_id="c7-o1", execution_id="case-7-partial-unfilled", exchange_id="binance", filled_quantity="0.5")
+    _insert_order(db, order_id="c7-o2", execution_id="case-7-partial-unfilled", exchange_id="kraken", side="sell", requested_quantity="1.0", status="rejected")
+
+    # 8. No orders -> None
+    _insert_execution(db, execution_id="case-8-no-orders", status="failed", outcome="failed_no_fills", started_at=BASE_TS + timedelta(seconds=9), completed_at=BASE_TS + timedelta(seconds=10))
+
+    rep = AnalyticsService(db).get_execution_performance_report("pf-perf")
+    ml = {m.execution_id: m for m in rep.multi_leg_quality}
+
+    assert ml["case-1-single-partial"].has_mixed_leg_fills is False
+    assert ml["case-1-single-partial"].all_legs_filled is False
+    assert ml["case-1-single-partial"].partially_filled_leg_count == 1
+
+    assert ml["case-2-two-partial"].has_mixed_leg_fills is False
+    assert ml["case-2-two-partial"].all_legs_filled is False
+    assert ml["case-2-two-partial"].partially_filled_leg_count == 2
+
+    assert ml["case-3-two-filled"].has_mixed_leg_fills is False
+    assert ml["case-3-two-filled"].all_legs_filled is True
+    assert ml["case-3-two-filled"].filled_leg_count == 2
+
+    assert ml["case-4-two-unfilled"].has_mixed_leg_fills is False
+    assert ml["case-4-two-unfilled"].all_legs_filled is False
+    assert ml["case-4-two-unfilled"].unfilled_leg_count == 2
+
+    assert ml["case-5-filled-unfilled"].has_mixed_leg_fills is True
+    assert ml["case-5-filled-unfilled"].all_legs_filled is False
+
+    assert ml["case-6-filled-partial"].has_mixed_leg_fills is True
+    assert ml["case-6-filled-partial"].all_legs_filled is False
+
+    assert ml["case-7-partial-unfilled"].has_mixed_leg_fills is True
+    assert ml["case-7-partial-unfilled"].all_legs_filled is False
+
+    assert ml["case-8-no-orders"].legs_available is False
+    assert ml["case-8-no-orders"].has_mixed_leg_fills is None
+    assert ml["case-8-no-orders"].all_legs_filled is None

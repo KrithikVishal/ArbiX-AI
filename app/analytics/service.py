@@ -436,6 +436,7 @@ class AnalyticsService:
             l_filled = 0
             l_partial = 0
             l_unfilled = 0
+            leg_classifications: set[str] = set()
             for om in exec_orders:
                 leg = ExecutionLegMetric(
                     order_id=om.order_id,
@@ -451,10 +452,13 @@ class AnalyticsService:
                 legs.append(leg)
                 if om.requested_quantity > Decimal("0") and om.filled_quantity == om.requested_quantity:
                     l_filled += 1
+                    leg_classifications.add("fully_filled")
                 elif om.filled_quantity > Decimal("0") and om.requested_quantity > Decimal("0") and om.filled_quantity < om.requested_quantity:
                     l_partial += 1
+                    leg_classifications.add("partially_filled")
                 else:
                     l_unfilled += 1
+                    leg_classifications.add("unfilled")
 
             comparable_legs = [lg for lg in legs if lg.fill_ratio is not None]
             least_leg = (
@@ -463,9 +467,7 @@ class AnalyticsService:
                 else None
             )
             all_filled_flag = l_filled == len(legs)
-            any_filled = any(lg.filled_quantity > Decimal("0") for lg in legs)
-            any_unfilled = any(lg.unfilled_quantity > Decimal("0") for lg in legs)
-            mixed_flag = any_filled and any_unfilled
+            mixed_flag = len(legs) >= 2 and len(leg_classifications) > 1
 
             multi_leg_quality.append(
                 MultiLegExecutionQuality(
