@@ -387,15 +387,58 @@ def validate_and_order_events(
 
         existing = seen_by_identity.get(ident)
         if existing is not None:
-            _, existing_digest = existing
+            existing_event, existing_digest = existing
             if existing_digest == digest:
                 duplicates += 1
+                if isinstance(event, IncrementalOrderBookDeltaEvent):
+                    prev_ts = event_effective_timestamp(existing_event, availability_mode)
+                    expected_next = event.final_update_id + 1
+                    sequence_gaps.append(
+                        SequenceGapRecord(
+                            exchange=event.exchange,
+                            symbol=event.symbol,
+                            expected_sequence_id=expected_next,
+                            actual_sequence_id=event.first_update_id,
+                            previous_timestamp_utc=prev_ts,
+                            current_timestamp_utc=eff_ts,
+                        )
+                    )
+                    notes.append(
+                        f"INVALID_RECONSTRUCTION_STATE: {event.exchange} {event.symbol} repeated "
+                        f"update interval [{event.first_update_id}, {event.final_update_id}] "
+                        "(exact duplicate)."
+                    )
+                    if validation_mode == "strict":
+                        raise DatasetIntegrityError(
+                            f"DUPLICATE_EVENT / INVALID_RECONSTRUCTION_STATE: repeated incremental "
+                            f"interval [{event.first_update_id}, {event.final_update_id}] for "
+                            f"identity '{ident}' detected in strict mode."
+                        )
+                    continue
                 if validation_mode == "strict":
                     raise DatasetIntegrityError(
                         f"DUPLICATE_EVENT: duplicate identity '{ident}' detected in strict mode."
                     )
                 continue
             conflicts_count += 1
+            if isinstance(event, IncrementalOrderBookDeltaEvent):
+                prev_ts = event_effective_timestamp(existing_event, availability_mode)
+                expected_next = event.final_update_id + 1
+                sequence_gaps.append(
+                    SequenceGapRecord(
+                        exchange=event.exchange,
+                        symbol=event.symbol,
+                        expected_sequence_id=expected_next,
+                        actual_sequence_id=event.first_update_id,
+                        previous_timestamp_utc=prev_ts,
+                        current_timestamp_utc=eff_ts,
+                    )
+                )
+                notes.append(
+                    f"INVALID_RECONSTRUCTION_STATE: {event.exchange} {event.symbol} repeated "
+                    f"update interval [{event.first_update_id}, {event.final_update_id}] "
+                    "(conflicting payload/timestamp)."
+                )
             if validation_mode == "strict":
                 conflicts.append(
                     ConflictRecord(
@@ -405,6 +448,12 @@ def validate_and_order_events(
                         action="rejected",
                     )
                 )
+                if isinstance(event, IncrementalOrderBookDeltaEvent):
+                    raise DatasetIntegrityError(
+                        f"CONFLICTING_DUPLICATE_EVENT / INVALID_RECONSTRUCTION_STATE: conflicting "
+                        f"repeated incremental interval [{event.first_update_id}, {event.final_update_id}] "
+                        f"for identity '{ident}'."
+                    )
                 raise DatasetIntegrityError(
                     f"CONFLICTING_DUPLICATE_EVENT: identity '{ident}' has conflicting payloads."
                 )
@@ -448,8 +497,10 @@ def validate_and_order_events(
         #   - Each delta covers an inclusive update interval [first_update_id, final_update_id].
         #   - If prev_final_update_id is provided, it must equal the previous final_update_id.
         #   - Contiguous continuation requires first_update_id == previous final_update_id + 1.
-        #   - Any mismatch, gap, overlap, repeated range, or non-monotonic interval marks
-        #     the reconstruction stream INVALID_RECONSTRUCTION_STATE (no synthetic repair).
+        #   - Repeated intervals are classified during identity/duplicate/conflict handling above
+        #     so diagnostics are never lost before continuity validation runs.
+        #   - Any mismatch, gap, overlap, or non-monotonic interval marks the reconstruction
+        #     stream INVALID_RECONSTRUCTION_STATE (no synthetic repair).
         notes.append(
             "INVALID_RECONSTRUCTION_STATE: incremental L2 delta stream has no baseline "
             "snapshot attached; deltas alone cannot reconstruct a valid order book."
@@ -499,22 +550,6 @@ def validate_and_order_events(
                     notes.append(
                         f"INVALID_RECONSTRUCTION_STATE: {ev.exchange} {ev.symbol} missing update "
                         f"interval (expected first_update_id={expected_next}, got {ev.first_update_id})."
-                    )
-                elif ev.first_update_id == prev_first_id and ev.final_update_id == prev_final_id:
-                    invalid_pairs.add(pair_key)
-                    sequence_gaps.append(
-                        SequenceGapRecord(
-                            exchange=ev.exchange,
-                            symbol=ev.symbol,
-                            expected_sequence_id=expected_next,
-                            actual_sequence_id=ev.first_update_id,
-                            previous_timestamp_utc=prev_ts,
-                            current_timestamp_utc=eff_ts,
-                        )
-                    )
-                    notes.append(
-                        f"INVALID_RECONSTRUCTION_STATE: {ev.exchange} {ev.symbol} repeated "
-                        f"update interval [{ev.first_update_id}, {ev.final_update_id}]."
                     )
                 elif ev.final_update_id < prev_final_id or ev.first_update_id < prev_first_id:
                     invalid_pairs.add(pair_key)

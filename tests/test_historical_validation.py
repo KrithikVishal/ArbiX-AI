@@ -321,8 +321,8 @@ def test_incremental_l2_continuity_matrix() -> None:
     assert len(rep_ov.sequence_gaps) == 1
     assert any("overlapping update interval" in n for n in rep_ov.notes)
 
-    # 5. Repeated update range -> rejected as duplicate in strict mode.
-    with pytest.raises(DatasetIntegrityError, match="DUPLICATE_EVENT"):
+    # 5. Repeated update range -> rejected as BOTH DUPLICATE_EVENT and INVALID_RECONSTRUCTION_STATE.
+    with pytest.raises(DatasetIntegrityError, match="DUPLICATE_EVENT / INVALID_RECONSTRUCTION_STATE"):
         validate_and_order_events(
             [
                 _delta("2026-09-01T12:00:00+00:00", 10, 12, 9),
@@ -345,3 +345,83 @@ def test_incremental_l2_continuity_matrix() -> None:
     )
     assert len(rep_nm.sequence_gaps) == 1
     assert any("non-monotonic update interval" in n for n in rep_nm.notes)
+
+
+def test_repeated_incremental_intervals_classification() -> None:
+    d_base = _delta("2026-09-01T12:00:00+00:00", 10, 12, 9)
+    d_next = _delta("2026-09-01T12:00:02+00:00", 13, 15, 12)
+
+    # A. Identical repeated interval in research_quarantine retains INVALID_RECONSTRUCTION_STATE.
+    ordered_dup, rep_dup = validate_and_order_events(
+        [d_base, d_base, d_next],
+        dataset_id="d-rep-dup-q",
+        fidelity_tier="orderbook_l2_incremental",
+        availability_mode="exchange_time",
+        validation_mode="research_quarantine",
+    )
+    assert len(ordered_dup) == 2
+    assert rep_dup.duplicate_count == 1
+    assert rep_dup.conflict_count == 0
+    assert len(rep_dup.sequence_gaps) == 1
+    assert rep_dup.sequence_gaps[0].expected_sequence_id == 13
+    assert rep_dup.sequence_gaps[0].actual_sequence_id == 10
+    assert any("exact duplicate" in n and "INVALID_RECONSTRUCTION_STATE" in n for n in rep_dup.notes)
+
+    # B. Same interval with different timestamp (strict & research_quarantine).
+    d_diff_ts = _delta("2026-09-01T12:00:01+00:00", 10, 12, 9)
+    with pytest.raises(
+        DatasetIntegrityError,
+        match="CONFLICTING_DUPLICATE_EVENT / INVALID_RECONSTRUCTION_STATE",
+    ):
+        validate_and_order_events(
+            [d_base, d_diff_ts],
+            dataset_id="d-rep-ts-s",
+            fidelity_tier="orderbook_l2_incremental",
+            availability_mode="exchange_time",
+            validation_mode="strict",
+        )
+
+    ordered_ts, rep_ts = validate_and_order_events(
+        [d_base, d_diff_ts, d_next],
+        dataset_id="d-rep-ts-q",
+        fidelity_tier="orderbook_l2_incremental",
+        availability_mode="exchange_time",
+        validation_mode="research_quarantine",
+    )
+    assert len(ordered_ts) == 1
+    assert rep_ts.conflict_count == 1
+    assert rep_ts.quarantined_count == 2
+    assert rep_ts.conflicts[0].action == "quarantined_both"
+    assert len(rep_ts.sequence_gaps) == 1
+    assert any("conflicting payload/timestamp" in n and "INVALID_RECONSTRUCTION_STATE" in n for n in rep_ts.notes)
+
+    # C. Same interval with conflicting bid_updates payload (strict & research_quarantine).
+    d_diff_payload = {
+        **d_base,
+        "bid_updates": [{"price": "60000", "quantity": "2.5"}],
+    }
+    with pytest.raises(
+        DatasetIntegrityError,
+        match="CONFLICTING_DUPLICATE_EVENT / INVALID_RECONSTRUCTION_STATE",
+    ):
+        validate_and_order_events(
+            [d_base, d_diff_payload],
+            dataset_id="d-rep-pay-s",
+            fidelity_tier="orderbook_l2_incremental",
+            availability_mode="exchange_time",
+            validation_mode="strict",
+        )
+
+    ordered_pay, rep_pay = validate_and_order_events(
+        [d_base, d_diff_payload, d_next],
+        dataset_id="d-rep-pay-q",
+        fidelity_tier="orderbook_l2_incremental",
+        availability_mode="exchange_time",
+        validation_mode="research_quarantine",
+    )
+    assert len(ordered_pay) == 1
+    assert rep_pay.conflict_count == 1
+    assert rep_pay.quarantined_count == 2
+    assert rep_pay.conflicts[0].action == "quarantined_both"
+    assert len(rep_pay.sequence_gaps) == 1
+    assert any("INVALID_RECONSTRUCTION_STATE" in n and "repeated update interval" in n for n in rep_pay.notes)
