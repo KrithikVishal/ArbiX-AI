@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections import Counter
 from datetime import datetime
 from typing import Sequence
 
@@ -395,16 +396,14 @@ class PersistenceService:
                 f"({persisted_entry_seq}) does not match persisted ledger entry count "
                 f"({len(raw_seq_rows)})."
             )
-        entry_prefix = f"{portfolio_id}-entry-"
         for expected_num, row in enumerate(raw_seq_rows, start=1):
             eid = str(row["entry_id"])
-            if eid.startswith(entry_prefix):
-                suffix = eid[len(entry_prefix) :]
-                if not suffix.isdigit() or int(suffix) != expected_num:
-                    raise RecoveryError(
-                        f"INVALID_ENTRY_SEQUENCE: entry_id '{eid}' breaks sequence "
-                        f"continuity (expected '{entry_prefix}{expected_num}')."
-                    )
+            expected_eid = f"{portfolio_id}-entry-{expected_num}"
+            if eid != expected_eid:
+                raise RecoveryError(
+                    f"INVALID_ENTRY_SEQUENCE: entry_id '{eid}' does not match expected "
+                    f"'{expected_eid}' at seq_index {expected_num - 1}."
+                )
 
         # 2) Exact bidirectional settled-fill & per-fill ledger accounting consistency
         raw_fill_rows = conn.execute(
@@ -507,6 +506,43 @@ class PersistenceService:
                 f"POSITION_RECONSTRUCTION_MISMATCH: failed to replay persisted executions "
                 f"for portfolio '{portfolio_id}': {exc}"
             ) from exc
+
+        # 4b) Exact per-fill ledger accounting validation (prevents compensating corruption)
+        fill_entry_types = ("trade_debit", "trade_credit", "fee", "realized_pnl_adjustment")
+        persisted_fill_entry_sig = Counter(
+            (
+                e.entry_type,
+                e.execution_id,
+                e.order_id,
+                e.fill_id,
+                e.exchange_id,
+                e.currency,
+                e.amount,
+            )
+            for e in entries
+            if e.entry_type in fill_entry_types or e.fill_id is not None
+        )
+        replayed_fill_entry_sig = Counter(
+            (
+                e.entry_type,
+                e.execution_id,
+                e.order_id,
+                e.fill_id,
+                e.exchange_id,
+                e.currency,
+                e.amount,
+            )
+            for e in replay_ledger.entries
+            if e.entry_type in fill_entry_types or e.fill_id is not None
+        )
+        if persisted_fill_entry_sig != replayed_fill_entry_sig:
+            missing = replayed_fill_entry_sig - persisted_fill_entry_sig
+            unexpected = persisted_fill_entry_sig - replayed_fill_entry_sig
+            raise RecoveryError(
+                f"FILL_LEDGER_MISMATCH: persisted per-fill ledger entries do not match "
+                f"canonical settlement replay for portfolio '{portfolio_id}'. "
+                f"missing={list(missing.elements())}, unexpected={list(unexpected.elements())}."
+            )
 
         replayed_positions = replay_ledger.export_internal_state()["positions"]  # type: ignore[assignment]
         persisted_positions = data["positions"]  # type: ignore[assignment]

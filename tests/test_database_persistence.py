@@ -919,3 +919,236 @@ class TestMilestone632RecoveryIntegrity:
                 PersistenceService(db).load_portfolio(pid2)
 
 
+class TestMilestone633LedgerAccounting:
+    """Regression tests for Milestone 6.3.3 exact per-fill ledger accounting and entry-ID continuity."""
+
+    def _seed_roundtrip_portfolio(self, db_path: Path, ts: datetime) -> str:
+        """Seed a portfolio with a buy + tracked sell so realized_pnl_adjustment exists."""
+        from app.risk.models import RiskAssessment
+        from app.trading.models import PaperExecution, PaperFill
+
+        pid = "p-rec-633"
+        with DatabaseConnection(db_path) as db:
+            svc = PersistenceService(db)
+            svc.initialize()
+            ledger = PortfolioLedger(
+                pid,
+                {"binance": {"USDT": Decimal("5000")}},
+                created_at=ts,
+            )
+            svc.save_initial_portfolio(ledger)
+
+            assessment = RiskAssessment(
+                approved=True,
+                risk_status="approved",
+                rejection_reasons=(),
+                currency="USDT",
+                evaluated_notional=Decimal("600"),
+                evaluated_net_profit=Decimal("10"),
+                evaluated_net_return_percent=Decimal("1.6"),
+                evaluation_timestamp=ts,
+            )
+            # Execution 1: Buy 0.01 BTC @ 60000, fee 0.00001 BTC -> net 0.00999 BTC
+            cand1 = ledger.clone()
+            e1 = PaperExecution(
+                execution_id="exec-633-buy",
+                opportunity_id="opp-633-buy",
+                risk_assessment=assessment,
+                orders=(
+                    PaperOrder(
+                        order_id="ord-633-buy",
+                        opportunity_id="opp-633-buy",
+                        exchange_id="binance",
+                        symbol="BTC/USDT",
+                        side="buy",
+                        order_type="market",
+                        requested_quantity=Decimal("0.01"),
+                        status="filled",
+                        created_at=ts,
+                        updated_at=ts,
+                    ),
+                ),
+                fills=(
+                    PaperFill(
+                        fill_id="fill-633-buy",
+                        order_id="ord-633-buy",
+                        exchange_id="binance",
+                        symbol="BTC/USDT",
+                        side="buy",
+                        filled_quantity=Decimal("0.01"),
+                        fill_price=Decimal("60000"),
+                        fee_amount=Decimal("0.00001"),
+                        fee_currency="BTC",
+                        filled_at=ts,
+                    ),
+                ),
+                status="completed",
+                started_at=ts,
+                completed_at=ts,
+            )
+            cand1.settle_execution(e1, timestamp=ts)
+            svc.persist_execution_with_candidate(
+                live_ledger=ledger, candidate_ledger=cand1, execution=e1
+            )
+
+            # Execution 2: Sell 0.00999 BTC @ 62000, fee 1.23876 USDT (produces realized_pnl_adjustment)
+            cand2 = ledger.clone()
+            e2 = PaperExecution(
+                execution_id="exec-633-sell",
+                opportunity_id="opp-633-sell",
+                risk_assessment=assessment,
+                orders=(
+                    PaperOrder(
+                        order_id="ord-633-sell",
+                        opportunity_id="opp-633-sell",
+                        exchange_id="binance",
+                        symbol="BTC/USDT",
+                        side="sell",
+                        order_type="market",
+                        requested_quantity=Decimal("0.00999"),
+                        status="filled",
+                        created_at=ts,
+                        updated_at=ts,
+                    ),
+                ),
+                fills=(
+                    PaperFill(
+                        fill_id="fill-633-sell",
+                        order_id="ord-633-sell",
+                        exchange_id="binance",
+                        symbol="BTC/USDT",
+                        side="sell",
+                        filled_quantity=Decimal("0.00999"),
+                        fill_price=Decimal("62000"),
+                        fee_amount=Decimal("1.23876"),
+                        fee_currency="USDT",
+                        filled_at=ts,
+                    ),
+                ),
+                status="completed",
+                started_at=ts,
+                completed_at=ts,
+            )
+            cand2.settle_execution(e2, timestamp=ts)
+            svc.persist_execution_with_candidate(
+                live_ledger=ledger, candidate_ledger=cand2, execution=e2
+            )
+        return pid
+
+    def test_rejects_trade_debit_corruption_even_with_compensating_entry(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "comp_debit.db"
+        ts = _now()
+        pid = self._seed_roundtrip_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                # Corrupt buy trade_debit from -600 to -500 and add compensating -100 trade_debit
+                # on the same currency so aggregate balance still reconciles!
+                target = tx.execute(
+                    "SELECT * FROM ledger_entries WHERE portfolio_id = ? AND fill_id = 'fill-633-buy' AND entry_type = 'trade_debit';",
+                    (pid,),
+                ).fetchone()
+                tx.execute(
+                    "UPDATE ledger_entries SET amount = '-500' WHERE entry_id = ?;",
+                    (target["entry_id"],),
+                )
+                cnt = tx.execute(
+                    "SELECT COUNT(*) AS c FROM ledger_entries WHERE portfolio_id = ?;",
+                    (pid,),
+                ).fetchone()["c"]
+                tx.execute(
+                    """
+                    INSERT INTO ledger_entries (
+                        entry_id, portfolio_id, seq_index, execution_id, order_id,
+                        fill_id, exchange_id, currency, entry_type, amount,
+                        timestamp, description
+                    ) VALUES (?, ?, ?, NULL, NULL, NULL, 'binance', 'USDT',
+                              'trade_debit', '-100', ?, 'compensating corruption');
+                    """,
+                    (f"{pid}-entry-{cnt + 1}", pid, cnt, datetime_to_utc_text(ts)),
+                )
+                tx.execute(
+                    "UPDATE portfolios SET entry_seq = ? WHERE portfolio_id = ?;",
+                    (cnt + 1, pid),
+                )
+            with pytest.raises(RecoveryError, match="FILL_LEDGER_MISMATCH"):
+                PersistenceService(db).load_portfolio(pid)
+
+    @pytest.mark.parametrize(
+        "sql_template",
+        [
+            # 2. Change trade_credit amount
+            "UPDATE ledger_entries SET amount = '999' WHERE portfolio_id = '{pid}' AND fill_id = 'fill-633-buy' AND entry_type = 'trade_credit';",
+            # 3. Change fee entry amount
+            "UPDATE ledger_entries SET amount = '-0.5' WHERE portfolio_id = '{pid}' AND fill_id = 'fill-633-buy' AND entry_type = 'fee';",
+            # 4a. Change entry currency
+            "UPDATE ledger_entries SET currency = 'ETH' WHERE portfolio_id = '{pid}' AND fill_id = 'fill-633-buy' AND entry_type = 'fee';",
+            # 4b. Change entry exchange_id
+            "UPDATE ledger_entries SET exchange_id = 'kraken' WHERE portfolio_id = '{pid}' AND fill_id = 'fill-633-buy' AND entry_type = 'fee';",
+            # 5a. Change entry order_id
+            "UPDATE ledger_entries SET order_id = 'wrong-order' WHERE portfolio_id = '{pid}' AND fill_id = 'fill-633-buy' AND entry_type = 'trade_debit';",
+            # 5b. Change entry execution_id
+            "UPDATE ledger_entries SET execution_id = 'wrong-exec' WHERE portfolio_id = '{pid}' AND fill_id = 'fill-633-buy' AND entry_type = 'trade_debit';",
+            # 7. Corrupt realized_pnl_adjustment entry
+            "UPDATE ledger_entries SET amount = '9999' WHERE portfolio_id = '{pid}' AND fill_id = 'fill-633-sell' AND entry_type = 'realized_pnl_adjustment';",
+        ],
+    )
+    def test_rejects_corrupted_per_fill_ledger_fields(
+        self, tmp_path: Path, sql_template: str
+    ) -> None:
+        db_path = tmp_path / "field_corrupt.db"
+        ts = _now()
+        pid = self._seed_roundtrip_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                tx.execute(sql_template.format(pid=pid))
+            with pytest.raises(RecoveryError, match="FILL_LEDGER_MISMATCH"):
+                PersistenceService(db).load_portfolio(pid)
+
+    def test_rejects_duplicate_unexpected_per_fill_ledger_entry(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "dup_fill_entry.db"
+        ts = _now()
+        pid = self._seed_roundtrip_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                cnt = tx.execute(
+                    "SELECT COUNT(*) AS c FROM ledger_entries WHERE portfolio_id = ?;",
+                    (pid,),
+                ).fetchone()["c"]
+                tx.execute(
+                    """
+                    INSERT INTO ledger_entries (
+                        entry_id, portfolio_id, seq_index, execution_id, order_id,
+                        fill_id, exchange_id, currency, entry_type, amount,
+                        timestamp, description
+                    ) VALUES (?, ?, ?, 'exec-633-buy', 'ord-633-buy', 'fill-633-buy',
+                              'binance', 'BTC', 'fee', '-0.00001', ?, 'duplicate fee');
+                    """,
+                    (f"{pid}-entry-{cnt + 1}", pid, cnt, datetime_to_utc_text(ts)),
+                )
+                tx.execute(
+                    "UPDATE portfolios SET entry_seq = ? WHERE portfolio_id = ?;",
+                    (cnt + 1, pid),
+                )
+            with pytest.raises(RecoveryError, match="FILL_LEDGER_MISMATCH"):
+                PersistenceService(db).load_portfolio(pid)
+
+    def test_rejects_arbitrary_nonstandard_entry_id(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "bad_eid.db"
+        ts = _now()
+        pid = self._seed_roundtrip_portfolio(db_path, ts)
+        with DatabaseConnection(db_path) as db:
+            with db.transaction() as tx:
+                tx.execute(
+                    "UPDATE ledger_entries SET entry_id = 'arbitrary-nonstandard-id' "
+                    "WHERE portfolio_id = ? AND seq_index = 0;",
+                    (pid,),
+                )
+            with pytest.raises(RecoveryError, match="INVALID_ENTRY_SEQUENCE"):
+                PersistenceService(db).load_portfolio(pid)
+
+
+
