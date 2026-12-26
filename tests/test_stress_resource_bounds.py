@@ -199,3 +199,81 @@ def test_benchmark_harness_deterministic_and_reports_metrics() -> None:
         m2["financial_output_digest"],
         replay_spec_id="bench-spec",
     )
+
+
+def test_benchmark_imports_without_resource_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+    import importlib
+    import scripts.benchmark_replay as bench_mod
+
+    real_import = builtins.__import__
+
+    def _block_resource(name: str, *args, **kwargs):
+        if name == "resource":
+            raise ModuleNotFoundError("No module named 'resource'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_resource)
+    reloaded = importlib.reload(bench_mod)
+    assert hasattr(reloaded, "_get_peak_rss_kb")
+    assert hasattr(reloaded, "run_replay_benchmark")
+
+
+def test_get_peak_rss_kb_windows_api_and_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+    import sys
+    import scripts.benchmark_replay as bench_mod
+
+    def _make_fake_windll(*, ok: bool, peak_bytes: int):
+        class _FakeFn:
+            argtypes: object = None
+            restype: object = None
+
+            def __call__(self, *args):
+                if len(args) == 0:
+                    return 1  # GetCurrentProcess handle
+                counters_ptr = args[1]
+                counters_obj = counters_ptr._obj
+                counters_obj.PeakWorkingSetSize = peak_bytes
+                return 1 if ok else 0
+
+        class _FakeKernel32:
+            def __init__(self) -> None:
+                self.GetCurrentProcess = _FakeFn()
+                self.K32GetProcessMemoryInfo = _FakeFn()
+
+        return lambda name, use_last_error=False: _FakeKernel32()
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", _make_fake_windll(ok=True, peak_bytes=65 * 1024 * 1024), raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+    assert bench_mod._get_peak_rss_kb() == 65 * 1024
+
+    # API failure raises explicitly instead of fabricating a value
+    monkeypatch.setattr(ctypes, "WinDLL", _make_fake_windll(ok=False, peak_bytes=0), raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+    with pytest.raises(RuntimeError, match="GetProcessMemoryInfo failed"):
+        bench_mod._get_peak_rss_kb()
+
+    # Non-positive PeakWorkingSetSize raises explicitly
+    monkeypatch.setattr(ctypes, "WinDLL", _make_fake_windll(ok=True, peak_bytes=0), raising=False)
+    with pytest.raises(RuntimeError, match="non-positive PeakWorkingSetSize"):
+        bench_mod._get_peak_rss_kb()
+
+
+def test_get_peak_rss_kb_unix_linux_and_darwin(monkeypatch: pytest.MonkeyPatch) -> None:
+    import resource
+    import sys
+    import types
+    import scripts.benchmark_replay as bench_mod
+
+    monkeypatch.setattr(
+        resource,
+        "getrusage",
+        lambda _who: types.SimpleNamespace(ru_maxrss=1024 * 50),
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert bench_mod._get_peak_rss_kb() == 1024 * 50
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert bench_mod._get_peak_rss_kb() == 50
