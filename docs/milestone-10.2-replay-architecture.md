@@ -17,6 +17,7 @@ All paths and interfaces below were inspected directly at commit `30f9f4187f1b67
 | **Config** | `app/config.py` (`Settings`, `TRADING_MODE="paper"`, `DATABASE_URL="sqlite:///data/arbix_ai.db"`) | Reuse read-only | Used to discover the protected primary paper-trading DB path so replay isolation unconditionally rejects it. |
 | **Historical Data** | `app/historical/models.py` (`DatasetManifest`, `PartitionManifestEntry`, `HistoricalOrderBookSnapshotEvent`, `IncrementalOrderBookDeltaEvent`, `TradeRecord`, `CandleRecord`, `AvailabilityMode`, `FidelityTier`, `validate_dataset_id`, `validate_partition_relative_path`), `app/historical/store.py` (`HistoricalDatasetStore.verify_integrity()`, `load_manifest()`, `stream_events()`, `sha256_file()`), `app/historical/validation.py` (`event_effective_timestamp()`, `event_sort_key()`, `validate_event_dict()`, `parse_strict_historical_json()`) | Reuse verbatim | Ordinary `.jsonl.gz` partitions are **sequentially readable only** (no constant-time gzip random seek). `stream_events()` revalidates symlinks and `Path.relative_to()` before opening each partition. |
 | **Market Models & Validator** | `app/data/models.py` (`OrderBookSnapshot`, `OrderBookLevel`, `_normalize_utc_timestamp`), `app/data/validator.py` (`MarketDataValidator.validate_order_book(book, now=...)`) | Reuse verbatim | `HistoricalOrderBookSnapshotEvent.to_order_book_snapshot(timestamp_mode=...)` converts to `OrderBookSnapshot`. |
+| **Strategies** | `app/strategies/triangular.py` (`TriangularArbitrageEngine.evaluate_cycle(cycle, order_books, initial_investment, *, constraints_by_symbol=None, now=None)`), `app/strategies/cross_exchange.py` (`CrossExchangeArbitrageEngine.evaluate_direction(*, symbol, buy_exchange, sell_exchange, buy_book, sell_book, quote_amount, buy_constraints=None, sell_constraints=None, available_balances=None, now=None)`) | Reuse verbatim via `ExecutionSynchronizer` | Both engines accept explicit `now=` for simulated time and return fresh immutable opportunity models with full fee, precision, residual-valuation, freshness, and eligibility recalculation. |
 | **Risk** | `app/risk/engine.py` (`RiskEngine.evaluate(opportunity, context, now=...)`), `app/risk/portfolio.py` (`PortfolioRiskEngine`) | Reuse verbatim | `RiskEngine.evaluate()` already accepts an explicit timezone-aware `now=` parameter for simulated time. |
 | **Paper Trading** | `app/trading/engine.py` (`PaperTradingEngine`, `PaperExecutionRequest(opportunity_id, risk_decision, requested_at)`), `app/trading/matcher.py` (`OrderBookMatcher`, `LiquidityLedger(order_books, validator=..., now=...)`), `app/trading/portfolio.py` (`PortfolioLedger`), `app/trading/session.py` (`PersistentPaperTradingSession`) | Reuse via thin adapter | **Verified constraints:** (1) `PersistentPaperTradingSession` is guarded by private `_SESSION_FACTORY_TOKEN`; only `start_new()` and `recover()` are allowed. (2) `PersistentPaperTradingSession` exposes no mutable public `PortfolioLedger` and has no pending-latency queue or cursor awareness. (3) `LiquidityLedger` is created **fresh per execution** inside `PaperTradingEngine`; it does not carry consumed depth across separate executions sharing the same snapshot generation. |
 | **Database** | `app/database/connection.py` (`DatabaseConnection`, `isolation_level=None`, `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`), `app/database/persistence_service.py` (`PersistenceService.initialize()`, `save_initial_portfolio()`, `load_portfolio_snapshot()`, `execute_and_persist()`), `app/database/read_only_connection.py` (`ReadOnlyDatabaseConnection`, `mode=ro`, `PRAGMA query_only = ON`) | Reuse isolated DB only | **Verified conflict to document:** `DatabaseConnection.connect()` calls `Path(self._target).parent.mkdir(parents=True, exist_ok=True)` and opens SQLite with normal writable `sqlite3.connect(self._target)` (not `O_NOFOLLOW`). Therefore, `app/replay/isolation.py` must perform exclusive `O_CREAT | O_EXCL | O_NOFOLLOW` directory/file checks and immediate pre-open revalidation **before** passing the path to `DatabaseConnection`. SQLite Schema v1 remains unchanged. |
@@ -116,31 +117,39 @@ CREATED ──start()──> RUNNING ──pause()──> PAUSED
   - Events missing `exchange_timestamp_utc` fail explicitly with `MISSING_EXCHANGE_TIMESTAMP`.
   - Reports are watermarked noting that local network arrival latency is ignored.
 
-### 5.2 Canonical Sort Tuple
+### 5.2 Deterministic Ordering Contract & Contradiction Handling
 
-- **`arrival_time` mode:**
-  `(ingestion_timestamp_utc, exchange, symbol, collector_session_id or "", capture_sequence_if_same_session, payload_sha256)`
-  - *Important rule:* `capture_sequence` establishes order **only within its own `collector_session_id`**. When two events come from **different** collector sessions and share the same `ingestion_timestamp_utc`, the scheduler **must not** compare `session_A.capture_sequence` against `session_B.capture_sequence` as chronological evidence.
-  - Instead, cross-session ties are broken deterministically by `(collector_session_id, payload_sha256)` — and recorded as an explicit `AmbiguityRecord(reason="CROSS_SESSION_TIMESTAMP_TIE")`.
+- **Within a single `collector_session_id` (`arrival_time` mode):**
+  - `capture_sequence` (and `capture_monotonic_ns` when present) is the **authoritative chronological order** across **all symbols and exchanges** captured by that session.
+  - `(collector_session_id, capture_sequence)` **must** take precedence over `(exchange, symbol)` whenever comparing two events from the same recording session.
+  - **Contradiction check:** If two events share the same `collector_session_id` and `e1.capture_sequence < e2.capture_sequence`, yet `e1.ingestion_timestamp_utc > e2.ingestion_timestamp_utc`, their timestamp order and sequence order **contradict** each other:
+    - Reject immediately with `OrderingContradictionError` / `DatasetIntegrityError("TIMESTAMP_SEQUENCE_CONTRADICTION")` in strict replay mode.
+    - Never silently reorder contradictory events into a misleading chronology.
+  - **Canonical `arrival_time` ordering key (across potentially multiple sessions):**
+    1. For two events sharing `ingestion_timestamp_utc` **and** `collector_session_id`: ordered strictly by `capture_sequence` (never by `exchange`/`symbol`).
+    2. For two events sharing `ingestion_timestamp_utc` from **different** `collector_session_id`s: `capture_sequence` is **never** compared across sessions. Break ties deterministically by `(collector_session_id, payload_sha256)` and emit `AmbiguityRecord(reason="CROSS_SESSION_TIMESTAMP_TIE")`.
+    3. For events with distinct `ingestion_timestamp_utc`: ordered by `ingestion_timestamp_utc`, after verifying intra-session `capture_sequence` order agrees (rejecting contradictions above).
 - **`exchange_time` mode:**
-  `(exchange_timestamp_utc, exchange, symbol, sequence_id if not None else -1, payload_sha256)`
+  - Ordered by `(exchange_timestamp_utc, exchange, symbol, sequence_id if not None else -1, payload_sha256)`.
   - Ties across different venues or missing `sequence_id` are broken deterministically by `(exchange, symbol, payload_sha256)` and recorded as `AmbiguityRecord` when order could affect execution.
 - **UUIDs prohibited:** `run_id`, `execution_id`, `order_id`, `collector_session_id` (if UUIDv4), or any random identifier must **never** be treated as chronological evidence.
 
 ### 5.3 Concrete Example — Ambiguous Multi-Session Event Ordering
 
-Suppose two overlapping collector sessions capture BTC/USDT snapshots at the exact same `ingestion_timestamp_utc = 2026-09-01T12:00:00.500000Z`:
-- Event 1: `session="sess-alpha"`, `capture_sequence=42`, `exchange="binance"`, `bid="60000"`, `payload_sha256="aaa..."`
-- Event 2: `session="sess-beta"`, `capture_sequence=3`, `exchange="binance"`, `bid="60005"`, `payload_sha256="bbb..."`
+Suppose two overlapping collector sessions capture events at the exact same `ingestion_timestamp_utc = 2026-09-01T12:00:00.500000Z`:
+- Event 1: `session="sess-alpha"`, `capture_sequence=42`, `exchange="binance"`, `symbol="BTC/USDT"`, `bid="60000"`, `payload_sha256="aaa..."`
+- Event 2: `session="sess-beta"`, `capture_sequence=3`, `exchange="kraken"`, `symbol="ETH/USDT"`, `bid="3000"`, `payload_sha256="bbb..."`
 
 Because `capture_sequence=3 < 42` is meaningless across distinct sessions:
-1. The scheduler orders canonically by `(ingestion_ts, exchange, symbol, session_id, payload_sha256)` → `sess-alpha` before `sess-beta` (100% repeatable across reruns).
-2. It emits `AmbiguityRecord(reason="CROSS_SESSION_TIMESTAMP_TIE", effective_ts=..., sessions=("sess-alpha", "sess-beta"), tie_break_key="session_id_and_payload_sha256")` into the replay diagnostics.
+1. The scheduler breaks the cross-session tie deterministically by `(collector_session_id, payload_sha256)` → `sess-alpha` before `sess-beta` (100% repeatable across reruns).
+2. It emits `AmbiguityRecord(reason="CROSS_SESSION_TIMESTAMP_TIE", effective_ts=..., sessions=("sess-alpha", "sess-beta"), tie_break_key="session_id_and_payload_sha256")`.
 3. It never claims `sess-beta` occurred earlier merely because `3 < 42`.
+
+Conversely, if `sess-alpha` records `(capture_sequence=1, symbol="ETH/USDT", exchange="kraken")` and `(capture_sequence=2, symbol="BTC/USDT", exchange="binance")` at the same `ingestion_timestamp_utc`, `capture_sequence=1` **always** precedes `capture_sequence=2` regardless of alphabetical exchange/symbol order.
 
 ---
 
-## 6. Market-State Reconstruction State Machine
+## 6. Market-State Reconstruction State Machine & L2 Gap Policies
 
 Tracked independently per `(exchange, symbol)`:
 
@@ -152,20 +161,30 @@ stateDiagram-v2
     AWAITING_BASELINE --> VALID_INCREMENTAL : baseline snapshot\n+ contiguous delta
     AWAITING_BASELINE --> INVALID_GAP : gap before sync
     VALID_SNAPSHOT --> VALID_SNAPSHOT : newer valid snapshot
-    VALID_SNAPSHOT --> STALE : age > max_book_age_s
+    VALID_SNAPSHOT --> STALE : age > max_book_age_seconds
     VALID_SNAPSHOT --> QUARANTINED : conflict / crossed book
     VALID_INCREMENTAL --> VALID_INCREMENTAL : contiguous delta\n(prev_final match & first == prev_final + 1)
     VALID_INCREMENTAL --> INVALID_GAP : gap / overlap / repeat /\nwrong predecessor / non-monotonic
-    VALID_INCREMENTAL --> STALE : age > max_book_age_s
+    VALID_INCREMENTAL --> STALE : age > max_book_age_seconds
     VALID_INCREMENTAL --> QUARANTINED : conflict / crossed book
-    INVALID_GAP --> AWAITING_BASELINE : explicit reset policy
+    INVALID_GAP --> AWAITING_BASELINE : resync_on_snapshot policy
+    INVALID_GAP --> VALID_SNAPSHOT : fresh verified full snapshot\n(resync_on_snapshot only)
     STALE --> VALID_SNAPSHOT : fresh valid snapshot
     STALE --> VALID_INCREMENTAL : fresh valid delta\n(if previously contiguous)
-    QUARANTINED --> VALID_SNAPSHOT : fresh valid snapshot\n(only if policy='resync_on_snapshot')
+    QUARANTINED --> VALID_SNAPSHOT : fresh verified full snapshot\n(resync_on_snapshot only)
 ```
 
-- **Execution gate:** `get_executable_book()` returns an `OrderBookSnapshot` **only** when state is `VALID_SNAPSHOT` or `VALID_INCREMENTAL`. All other states (`UNINITIALIZED`, `AWAITING_BASELINE`, `INVALID_GAP`, `STALE`, `QUARANTINED`) return `None` and **block execution**.
-- **Duplicate / conflict / crossed books:** Reuses M10.1 rules — crossed books (`best_bid >= best_ask`) always transition to `QUARANTINED`; conflicting updates quarantine the book until a fresh valid snapshot resynchronizes it (no synthetic repair).
+### Explicit L2 Gap Recovery Policies (`l2_gap_policy`)
+
+1. **`fail_on_gap` (default strict replay behavior):**
+   - Any sequence gap, overlap, repeated interval, predecessor mismatch, non-monotonic update, conflict, or invalid reconstruction state **immediately fails** the replay run (`status="failed"`, raises `ReconstructionFailureError`).
+   - All pending intents are marked `expired_run_failed`. No further events are processed or executed.
+2. **`resync_on_snapshot` (explicit research/quarantine opt-in):**
+   - The affected `(exchange, symbol)` transitions to `INVALID_GAP` (or `QUARANTINED`) and becomes **strictly non-executable** (`get_executable_book()` returns `None`).
+   - Pending execution intents requiring that `(exchange, symbol)` are immediately expired with `reason="BOOK_INVALID_GAP"` (or `"BOOK_QUARANTINED"`).
+   - Incremental deltas arriving while in `INVALID_GAP` are discarded and counted in `diagnostics.dropped_unsynced_deltas`.
+   - The book remains non-executable until a **fresh, verified full snapshot** arrives, resetting state to `VALID_SNAPSHOT` / `AWAITING_BASELINE` and re-establishing continuity (logged as `ReconstructionResyncRecord`).
+- **Universal invariant:** Neither policy may **ever** permit execution using an invalid, stale, quarantined, or partially reconstructed book.
 
 ### Concrete Example — L2 Sequence Gap
 
@@ -173,39 +192,49 @@ For `orderbook_l2_incremental` on `binance BTC/USDT`:
 - Book is `VALID_INCREMENTAL` after applying `[10, 12]`.
 - Next delta arrives with `prev_final_update_id=12`, `first_update_id=14`, `final_update_id=16`.
 - Even though `prev_final_update_id == 12` matches, `14 != 12 + 1` (update `13` is missing).
-- Transition: `VALID_INCREMENTAL -> INVALID_GAP`.
-- Emit `ReconstructionFailure(code="L2_SEQUENCE_GAP", expected_first=13, actual_first=14)`.
-- Any pending execution intent requiring `binance BTC/USDT` is expired with `reason="BOOK_INVALID_GAP"`.
-- The book remains non-executable until a fresh verified baseline snapshot arrives and re-establishes continuity.
+- Transition: `VALID_INCREMENTAL -> INVALID_GAP`, emitting `ReconstructionFailure(code="L2_SEQUENCE_GAP", expected_first=13, actual_first=14)`.
+- Under `fail_on_gap` (default): replay run halts immediately with `status="failed"`.
+- Under `resync_on_snapshot`: pending intents touching `binance BTC/USDT` expire (`BOOK_INVALID_GAP`), subsequent deltas are dropped until a verified baseline snapshot arrives, and no orders can execute on that pair meanwhile.
 
 ---
 
-## 7. Execution Synchronization and Risk Re-Evaluation Sequence
+## 7. Execution Synchronization, Explicit Limits & Execution-Time Opportunity Reconstruction
 
-For any pending intent targeting one or more venues (e.g., cross-exchange buy on `binance`, sell on `kraken`):
+### 7.1 Explicit Validated Synchronization Limits (`SyncConfig`)
 
-1. **Per-venue timestamp tracking:** Maintain `book_effective_ts[exchange, symbol]` independently for every venue.
-2. **Freshness check:** Require `0 <= (clock_now - book_effective_ts) <= max_book_age_seconds` for **every** required leg.
-3. **Cross-exchange skew check:** Require `max(leg_ts) - min(leg_ts) <= max_venue_skew_ms` (configured in `ReplayConfig`).
-4. **Snapshot identity check:** Pending intents retain the exact `decision_snapshot_hashes: Mapping[tuple[str, str], str]`. When execution fires:
-   - If a newer snapshot has superseded the decision snapshot, the old snapshot's liquidity **cannot** be reused; evaluate against the current eligible snapshot (or expire if policy is `exact_snapshot_only`).
-   - If the same snapshot remains eligible under explicit freshness and latency rules, `ReplayExecutionAdapter` supplies the snapshot with **already-consumed depth decremented** so liquidity is never reused across executions.
-5. **Mandatory execution-time risk re-evaluation:**
-   - Re-construct `RiskContext` from the **current** `PortfolioLedger` balances/positions/daily P&L at `clock_now`.
-   - Call `RiskEngine.evaluate(opportunity_at_exec_books, current_risk_context, now=clock_now)` (and `PortfolioRiskEngine` when multiple intents mature together).
-   - A decision-time risk approval **never** authorizes execution against materially changed, stale, or unsynchronized market state.
-6. **Commit:** Only if synchronization, freshness, skew, liquidity, and execution-time risk checks **all** pass does `ReplayExecutionAdapter` call `PersistentPaperTradingSession.execute_approved(..., executed_at=clock_now)`.
+No arbitrary universal defaults are hard-coded:
+
+| Parameter | Unit & Valid Range | Cross-Exchange Replay | Single-Exchange Replay | Invalid / Absent Behavior |
+|---|---|---|---|---|
+| `max_book_age_seconds` | `Decimal` (finite, `> 0`) | **Mandatory** | **Mandatory** | Fails pre-replay validation (`ReplayConfigError("MISSING_OR_INVALID_MAX_BOOK_AGE")`). |
+| `max_venue_skew_ms` | `int` (`>= 0`) | **Mandatory** | Optional (`None` permitted) | Fails pre-replay validation on cross-exchange runs (`ReplayConfigError("MISSING_OR_INVALID_MAX_VENUE_SKEW")`). |
+
+### 7.2 Mandatory Execution-Time Opportunity Reconstruction Sequence
+
+The original decision-time opportunity or risk approval must **never** be reused as execution-time authorization. When a pending intent matures at `clock_now`:
+
+1. **Retrieve currently eligible synchronized books** from `MarketStateReconstructor.get_executable_book(exchange, symbol, now=clock_now, max_age_seconds=sync_config.max_book_age_seconds)` for every required leg.
+   - Verify per-venue timestamp freshness (`0 <= clock_now - book_ts <= max_book_age_seconds`).
+   - For cross-exchange intents, verify `max(leg_ts) - min(leg_ts) <= max_venue_skew_ms`.
+   - Enforce snapshot identity: old snapshot liquidity cannot be reused after a newer snapshot supersedes it unless it remains eligible under explicit freshness and latency rules; if the same snapshot remains eligible, pass the **consumed-depth-decremented** snapshot copy from `ReplayExecutionAdapter`.
+2. **Recalculate the strategy opportunity** using the currently eligible books and **verified existing strategy APIs** (no invented methods, no modification to approved strategy behavior):
+   - Triangular: `TriangularArbitrageEngine.evaluate_cycle(cycle, exec_order_books, initial_investment, constraints_by_symbol=..., now=clock_now)` (`app/strategies/triangular.py:745`).
+   - Cross-exchange: `CrossExchangeArbitrageEngine.evaluate_direction(symbol=..., buy_exchange=..., sell_exchange=..., buy_book=..., sell_book=..., quote_amount=..., buy_constraints=..., sell_constraints=..., available_balances=current_balances, now=clock_now)` (`app/strategies/cross_exchange.py:355`).
+3. **Verify recalculated economics & eligibility:** Quantities, prices, fees, residual valuation, profitability, constraints, freshness, capital availability, and `execution_eligibility == "eligible"` are taken strictly from the **newly recalculated** execution-time opportunity.
+4. **Construct a fresh `RiskContext`** from the current `PortfolioLedger` balances, open exposure, and daily P&L at `clock_now`.
+5. **Re-evaluate individual and portfolio risk** via `RiskEngine.evaluate(recalculated_opportunity, current_risk_context, now=clock_now)` (and `PortfolioRiskEngine` when multiple intents mature at the same `clock_now`).
+6. **Execute only if all checks pass:** Call `PersistentPaperTradingSession.execute_approved(..., executed_at=clock_now)` inside `ReplayExecutionAdapter`, passing the exact recalculated opportunity/risk approval and deterministic `execution_id`.
 
 ### Concrete Example — Stale Cross-Exchange Books
 
-At `clock_now = 12:00:05.000Z` with `max_book_age_seconds = 2.0`, `max_venue_skew_ms = 500`:
+At `clock_now = 12:00:05.000Z` with configured `max_book_age_seconds = Decimal("2.0")`, `max_venue_skew_ms = 500`:
 - `binance BTC/USDT` book timestamp: `12:00:04.800Z` (age `0.2s` — fresh).
 - `kraken BTC/USDT` book timestamp: `12:00:01.900Z` (age `3.1s` — stale; venue skew `2900ms > 500ms`).
-- Result: `ExecutionSynchronizer` rejects/expires the intent with `STALE_EXECUTION_BOOK` and `VENUE_SKEW_EXCEEDED`. `RiskEngine` and `PaperTradingEngine` are **not** invoked.
+- Result: Step 1 fails; intent expires with `STALE_EXECUTION_BOOK` and `VENUE_SKEW_EXCEEDED`. Steps 2–6 are **not** executed.
 
 ---
 
-## 8. Checkpoint and Resume Protocol
+## 8. Checkpoint and Database Recovery Protocol
 
 ### 8.1 Versioned Checkpoint Contract (`ReplayCheckpoint`, `schema_version="1.0.0"`)
 
@@ -214,8 +243,8 @@ Stored as atomic sibling JSON files (`<run_dir>/checkpoints/ckpt_<seq:08d>.json`
 - **Logical cursor (NOT a byte-seek offset):** `partition_index`, `partition_relative_path`, `partition_sha256`, `logical_line_index` (decompressed JSONL line ordinal within that partition), `emitted_event_count`, `last_event_hash`.
 - **Clock & scheduler:** `clock_now_utc`, serialized bounded reorder-buffer heap entries, `ambiguity_count`, `late_dropped_events`.
 - **Market state:** Per-`(exchange, symbol)` reconstruction state, active snapshot/delta metadata, `consumed_liquidity` map keyed by `(exchange, symbol, snapshot_event_hash, side, price_level)`.
-- **Pending intents & counters:** Serialized `pending_execution_intents`, `next_execution_ordinal`, `next_order_ordinal`.
-- **Persistence verification anchor:** `replay_db_entry_seq`, `last_persisted_execution_id`, `persisted_execution_count`, `portfolio_state_digest`.
+- **Pending intents & deterministic ordinals:** Serialized `pending_execution_intents`, `next_execution_ordinal`, `next_order_ordinal`.
+- **Deterministic persistence anchor (verified against recovered `replay.db`):** `replay_db_entry_seq`, `last_persisted_execution_id`, `persisted_execution_count`, `portfolio_state_digest` (SHA-256 of canonical `PortfolioLedger.export_internal_state()`).
 - **Integrity:** `checkpoint_sha256` computed over canonical JSON body excluding `checkpoint_sha256`.
 
 ### 8.2 Gzip Resume Semantics (No Constant-Time Seek Claims)
@@ -226,37 +255,49 @@ Ordinary `.jsonl.gz` partitions are **sequentially readable only**. A `logical_l
 3. Resume emitting events at `logical_line_index`.
 *(Constant-time seeking would require explicitly designed chunked/block-indexed compression, which is deferred.)*
 
-### 8.3 Atomic Write & Crash Scenarios
+### 8.3 Exact Persistence Order & Crash Recovery Matrix
 
-Write sequence: create temp file inside `<run_dir>/checkpoints/` → write UTF-8 canonical JSON → `flush()` → `os.fsync()` → `os.replace(tmp, ckpt_<seq>.json)` → `fsync` parent dir.
+**Normal commit order (always DB-first, checkpoint-second):**
+1. Execute and `COMMIT` execution atomically in `replay.db` via `PersistentPaperTradingSession.execute_approved()` (using deterministic `execution_id = f"{replay_spec_id[:16]}-exec-{next_execution_ordinal:08d}"`, protected by `PersistenceService` idempotency digest).
+2. Only **after** SQLite `COMMIT` succeeds, write `ckpt_<seq>.json` atomically: temp file in `<run_dir>/checkpoints/` → `flush()` → `os.fsync()` → `os.replace(tmp, ckpt_<seq>.json)` → `fsync` parent dir.
 
-| Crash Scenario | Recovery Behavior |
-|---|---|
-| **Interrupted checkpoint write (partial `.tmp_*` file)** | Previous committed `ckpt_<seq-1>.json` remains intact and valid. Orphans matching `.tmp_*` are ignored (and reported/cleaned explicitly). Resume replays deterministically from `ckpt_<seq-1>.json` with zero lost or duplicated events. |
-| **Crash after `replay.db` COMMIT, before checkpoint write** | On resume from `ckpt_<seq-1>.json`, `recovered_entry_seq > checkpoint.replay_db_entry_seq`. Resume detects the mismatch and **halts** with `CheckpointIntegrityError("DB_CHECKPOINT_DIVERGENCE")` rather than silently re-executing or skipping. |
-| **Corrupted checkpoint JSON or SHA-256 mismatch** | Fails immediately with `CheckpointIntegrityError("CHECKPOINT_CHECKSUM_MISMATCH")`. |
-| **Changed dataset, config, or incompatible `schema_version` / `engine_version`** | Rejected immediately with `CheckpointCompatibilityError`. Never resumes across mismatched specs. |
+| Failure / Divergence Scenario | Verification Check | Required Recovery Action |
+|---|---|---|
+| **Crash during checkpoint temp-file write (partial `.tmp_*`)** | Temp file ignored; latest committed `ckpt_<seq-1>.json` SHA-256 valid; anchor matches `replay.db`. | Resume cleanly from `ckpt_<seq-1>.json`. Orphan `.tmp_*` logged and left/cleaned explicitly. |
+| **DB commit succeeded, checkpoint write failed or crashed before `os.replace()`** | On recovery, `recovered_db_entry_seq > checkpoint.replay_db_entry_seq` (or `persisted_execution_count` exceeds checkpoint). | **Database is ahead of checkpoint.** Safe automatic resume is **impossible** because the cursor/in-memory scheduler state at the committed execution is unknown. **Halt explicitly** with `CheckpointIntegrityError("DB_AHEAD_OF_CHECKPOINT_OPERATOR_REQUIRED")`. Never silently replay or skip financial events. |
+| **Checkpoint ahead of persisted DB state** | On recovery, `recovered_db_entry_seq < checkpoint.replay_db_entry_seq` or `last_persisted_execution_id` missing from `replay.db`. | **Halt explicitly** with `CheckpointIntegrityError("CHECKPOINT_AHEAD_OF_DB_OPERATOR_REQUIRED")`. Indicates rolled-back, truncated, or mismatched DB file. |
+| **Same `entry_seq`, mismatched `portfolio_state_digest` or `last_persisted_execution_id`** | Anchor equality check fails. | **Halt explicitly** with `CheckpointIntegrityError("PERSISTENCE_ANCHOR_MISMATCH")`. |
+| **Duplicate execution retry inside same run** | Deterministic `execution_id` + `PersistenceService` payload digest check. | Identical payload is idempotently recognized; conflicting payload raises `IdempotencyConflictError`. |
+| **Corrupted checkpoint JSON / SHA-256 mismatch** | Hash verification fails. | **Halt explicitly** with `CheckpointIntegrityError("CHECKPOINT_CHECKSUM_MISMATCH")`. |
+| **Changed dataset, config, or incompatible `schema_version` / `engine_version`** | Header compatibility check fails. | **Halt explicitly** with `CheckpointCompatibilityError`. |
 
 ---
 
-## 9. Replay Database and Filesystem Isolation Model
+## 9. Replay Database and Filesystem Isolation Model (Threat Model & Preconditions)
 
 Workspace layout: `<replay_root>/<replay_spec_id>/<run_id>/{run_manifest.json, replay.db, checkpoints/}`.
 
-Hardened TOCTOU defenses in `app/replay/isolation.py` (**`samefile()` alone is insufficient**):
-1. **Strict identifier validation:** Reuse `validate_dataset_id()` pattern for `replay_spec_id` and `run_id`.
-2. **Exclusive directory creation:** Create `<run_dir>` via `os.mkdir(run_dir, mode=0o700)` (`FileExistsError` fails immediately with `RUN_DIRECTORY_EXISTS`).
-3. **No-follow creation & traversal:** Walk every component from `replay_root` down to `replay.db`, rejecting any symlink (`is_symlink()`) and using `os.open(..., os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL)` where supported for marker/manifest files.
-4. **Resolved-path containment:** Verify `Path.relative_to()` keeps every path strictly inside `replay_root`.
-5. **Protected-file checks:** Reject if `replay.db` matches or shares file identity (`os.path.samefile`) with the primary `DATABASE_URL` DB (or its `-wal`, `-shm`, `-journal` sidecars) or any file inside the historical dataset root.
-6. **Pre-open revalidation:** Because `DatabaseConnection.connect()` opens SQLite by path string without `O_NOFOLLOW`, revalidate directory inode, symlink absence, and containment **immediately before** instantiating `DatabaseConnection(replay_db_path)`.
-7. **Run-ownership marker:** `run_manifest.json` records `workspace_kind="arbix_replay_v1"`, `replay_spec_id`, `run_id`, and `created_at_utc`. Resume refuses to open any SQLite DB lacking a matching ownership manifest.
-8. **Source immutability:** Replay opens historical datasets strictly via `HistoricalDatasetStore.stream_events()` (read-only) and never writes inside `data/historical/`.
+### Security Precondition & Residual Limitation (Explicit)
+
+Because `DatabaseConnection.connect()` (`app/database/connection.py:109`) calls `sqlite3.connect(self._target)` by filesystem path without `O_NOFOLLOW`, **pre-open path revalidation alone cannot completely eliminate TOCTOU races** if an untrusted user or process has write permission to `replay_root` or `<run_dir>`.
+
+**Explicit security precondition:** Complete isolation relies on running replay inside a **private workspace owned by the current user (`uid == os.getuid()` on POSIX) that untrusted users/processes cannot modify**.
+
+### Defense-in-Depth Checks in `app/replay/isolation.py`
+
+1. **Ownership & permission verification:** Require `replay_root` and `<run_dir>` to be owned by the current user (where supported), mode `0o700` for newly created directories, and **reject** any existing ancestor/workspace directory that is group- or world-writable (`st_mode & 0o022 != 0`) unless owned and restricted properly.
+2. **Strict identifier validation:** Validate `replay_spec_id` and `run_id` with `validate_dataset_id()` rules (no separators, `..`, whitespace, or control chars).
+3. **Exclusive workspace creation:** Create `<run_dir>` via `os.mkdir(run_dir, mode=0o700)` (`FileExistsError` fails immediately with `RUN_DIRECTORY_EXISTS`).
+4. **Symlink & hard-link rejection:** Walk every component from `replay_root` to `replay.db`, rejecting any symlink (`is_symlink()`), and use `os.open(..., os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL)` where supported for `run_manifest.json`. Reject existing target files whose `st_nlink > 1` (hard links) or that match `os.path.samefile()` against any protected file.
+5. **Directory identity & containment:** Record `(st_dev, st_ino)` of `<run_dir>` on creation; verify `Path.relative_to()` keeps every path strictly inside `replay_root`; reject any path matching the primary `DATABASE_URL` DB (and `-wal`, `-shm`, `-journal` sidecars) or historical dataset root.
+6. **Immediate pre-open revalidation:** Immediately before instantiating `DatabaseConnection(replay_db_path)`, re-verify `<run_dir>` `(st_dev, st_ino)`, symlink absence, permissions, and containment.
+7. **Run-ownership marker:** `run_manifest.json` records `workspace_kind="arbix_replay_v1"`, `replay_spec_id`, `run_id`, and `created_at_utc`. Resume refuses any DB without a matching ownership manifest.
+8. **Source immutability:** Replay reads historical datasets strictly via `HistoricalDatasetStore.stream_events()` and never writes inside `data/historical/`.
 
 ### Concrete Example — Corrupted Manifest
 
-Before opening the replay loop, `HistoricalDatasetSource` calls `HistoricalDatasetStore.verify_integrity(dataset_id)`:
-- If `manifest.json` has been altered (even one byte in `total_records` or a partition hash), `MANIFEST_CHECKSUM_MISMATCH` is raised immediately.
+Before creating any replay workspace, `HistoricalDatasetSource` calls `HistoricalDatasetStore.verify_integrity(dataset_id)`:
+- If `manifest.json` has been altered, `MANIFEST_CHECKSUM_MISMATCH` is raised immediately.
 - If a `.jsonl.gz` partition file has been modified or truncated, `PARTITION_SIZE_MISMATCH` or `PARTITION_CHECKSUM_MISMATCH` is raised immediately.
 - No replay workspace directory or `replay.db` is created.
 
@@ -286,11 +327,13 @@ Compare **financial outputs and reconciliation digests** — **never** SQLite bi
 
 | Exception (`app/replay/exceptions.py`) | Trigger Examples | State Safety |
 |---|---|---|
-| `ReplayConfigError` | Invalid limits, missing required timestamp mode, unsupported `fidelity_tier`. | Fails before workspace creation. |
-| `ReplayIsolationError` | Primary DB collision, symlink/hard-link escape, existing `run_dir`, unowned DB. | Refuses to open/modify target path. |
+| `ReplayConfigError` | Invalid limits, missing `max_book_age_seconds` / `max_venue_skew_ms` (cross-exchange), missing required timestamp mode, unsupported `fidelity_tier`. | Fails before workspace creation. |
+| `ReplayIsolationError` | Primary DB collision, group/world-writable dir, symlink/hard-link escape, existing `run_dir`, unowned DB. | Refuses to open/modify target path. |
+| `OrderingContradictionError` | Within-session `capture_sequence` contradicts `ingestion_timestamp_utc`. | Halts run; marks `failed`. |
+| `ReconstructionFailureError` | L2 gap/overlap/repeat/predecessor mismatch under `fail_on_gap`. | Halts run; expires pending intents; marks `failed`. |
 | `LookAheadViolationError` | Backward `SimulationClock` jump, execution against pre-target book. | Halts run; marks `failed`. |
 | `DatasetIntegrityError` *(reused M10.1)* | Corrupted manifest/partition, missing partition, crossed book. | Fails closed; never skips corrupt data. |
-| `CheckpointIntegrityError` | Bad checkpoint SHA-256, `DB_CHECKPOINT_DIVERGENCE`, oversized checkpoint. | Refuses unsafe resume. |
+| `CheckpointIntegrityError` | Bad checkpoint SHA-256, `DB_AHEAD_OF_CHECKPOINT_OPERATOR_REQUIRED`, `CHECKPOINT_AHEAD_OF_DB_OPERATOR_REQUIRED`, `PERSISTENCE_ANCHOR_MISMATCH`, oversized checkpoint. | Halts and requires operator intervention. |
 | `CheckpointCompatibilityError` | Mismatched `replay_spec_id`, `dataset_manifest_sha256`, or `schema_version`. | Refuses cross-spec resume. |
 | `ReplayLimitExceededError` | Buffer, event-size, memory, processing-time, or checkpoint-size cap hit. | Transitions to `failed`/`stopped` with intact prior checkpoint. |
 | `DeterminismMismatchError` | Same `replay_spec_id` produces different `financial_output_digest`. | Fails verification gate loudly. |
@@ -314,24 +357,24 @@ Compare **financial outputs and reconciliation digests** — **never** SQLite bi
 
 ## 13. Test Strategy (For Future Implementation)
 
-- **Deterministic fixtures:** Small seeded synthetic datasets (valid `orderbook_l2_snapshot`, valid `orderbook_l2_incremental` with baseline, cross-exchange pair with skew, overlapping dual-session fixture).
-- **Scheduler & clock tests:** Equal-timestamp tie-breaking, cross-session ambiguity reporting, rejection of UUID ordering, backward clock jump rejection, missing ingestion timestamp requires explicit `exchange_time`.
-- **Reconstruction tests:** Snapshot init, contiguous delta apply, missing interval with matching predecessor, stale/quarantined books blocking execution, reset policy.
-- **Sync & risk tests:** Stale cross-exchange leg expires intent, venue skew exceeding limit blocks execution, execution-time risk re-evaluation rejects after price moves against decision-time approval, consumed liquidity carried across two intents on one snapshot generation.
-- **Checkpoint & crash tests:** Pause/resume yields identical `financial_output_digest` to uninterrupted run; interrupted `.tmp_*` ignored cleanly; `DB_CHECKPOINT_DIVERGENCE` rejected; changed dataset/spec rejected; gzip logical-cursor resume verifies `last_event_hash`.
-- **Isolation & adversarial tests:** Primary DB rejection, symlink/hard-link rejection, existing `run_dir` collision, unowned SQLite file rejection, historical dataset byte-unchanged after replay.
+- **Deterministic fixtures:** Small seeded synthetic datasets (valid `orderbook_l2_snapshot`, valid `orderbook_l2_incremental` with baseline, cross-exchange pair with skew, overlapping dual-session fixture, same-session cross-symbol/cross-exchange fixture).
+- **Scheduler & clock tests:** Same-session events across different symbols and exchanges ordered strictly by `capture_sequence`; contradiction between timestamp order and within-session `capture_sequence` rejected; cross-session ties never compare sequence numbers and emit `AmbiguityRecord`; rejection of UUID ordering; backward clock jump rejection; missing ingestion timestamp requires explicit `exchange_time`.
+- **Reconstruction & L2 policy tests:** Snapshot init, contiguous delta apply, missing interval with matching predecessor; `fail_on_gap` halts immediately; `resync_on_snapshot` keeps affected book non-executable until fresh verified full snapshot arrives and expires pending intents; stale/quarantined books block execution.
+- **Sync, limits & execution-time reconstruction tests:** Missing/invalid `max_book_age_seconds` fails pre-replay; missing/invalid `max_venue_skew_ms` fails cross-exchange pre-replay while allowed on single-exchange replay; stale cross-exchange leg expires intent; venue skew exceeding limit blocks execution; execution-time opportunity recalculated via `TriangularArbitrageEngine.evaluate_cycle()` / `CrossExchangeArbitrageEngine.evaluate_direction()`; decision-time approval never bypasses execution-time risk rejection; consumed liquidity carried across two intents on one snapshot generation.
+- **Checkpoint & crash tests:** Pause/resume yields identical `financial_output_digest` to uninterrupted run; interrupted `.tmp_*` ignored cleanly; DB-ahead-of-checkpoint halts with `DB_AHEAD_OF_CHECKPOINT_OPERATOR_REQUIRED`; checkpoint-ahead-of-DB halts with `CHECKPOINT_AHEAD_OF_DB_OPERATOR_REQUIRED`; mismatched `portfolio_state_digest` / `last_persisted_execution_id` halts; duplicate execution ID idempotency verified; changed dataset/spec rejected; gzip logical-cursor resume verifies `last_event_hash`.
+- **Isolation & adversarial tests:** Primary DB rejection, group/world-writable replay root rejection, symlink/hard-link (`st_nlink > 1`) rejection, directory inode `(st_dev, st_ino)` revalidation, existing `run_dir` collision, unowned SQLite file rejection, historical dataset byte-unchanged after replay.
 - **Repeatability & AST tests:** Two fresh `run_id`s with identical `ReplaySpec` produce identical `financial_output_digest`; AST test forbids `app.exchanges`, `app.dashboard`, `streamlit`, and raw `datetime.now()` inside `app/replay/`.
 
 ---
 
 ## 14. Milestone 10.2 Implementation Breakdown & Acceptance Criteria
 
-1. **10.2a — Core clock, source, scheduler, config & isolation:** `exceptions.py`, `config.py`, `clock.py`, `source.py`, `scheduler.py`, `isolation.py` + unit/adversarial tests.
-   - *Acceptance:* Verified SHA-256 gating, monotonic clock, deterministic cross-session ambiguity reporting, TOCTOU-hardened workspace isolation.
-2. **10.2b — Market-state reconstructor & execution synchronizer:** `market_state.py`, `sync.py`, `adapter.py` + state-machine and risk-re-evaluation tests.
-   - *Acceptance:* Invalid L2 state blocks execution; cross-exchange skew/staleness enforced; consumed snapshot-gen liquidity tracked across executions.
-3. **10.2c — Checkpoint, digest, engine & CLI:** `checkpoint.py`, `digest.py`, `engine.py`, `cli.py`, `__main__.py` + crash-recovery, repeatability, and AST tests.
-   - *Acceptance:* Uninterrupted vs. resumed runs produce identical `financial_output_digest`; zero regressions across full pytest suite; no schema/dependency changes.
+1. **10.2a — Core clock, source, scheduler, config & isolation:** `exceptions.py`, `config.py`, `clock.py`, `source.py`, `scheduler.py`, `isolation.py` + unit/adversarial tests (including same-session cross-symbol/cross-exchange ordering, timestamp/sequence contradictions, and workspace ownership/permission checks).
+   - *Acceptance:* Verified SHA-256 gating, monotonic clock, intra-session sequence precedence & cross-session ambiguity reporting, explicit `SyncConfig` validation, hardened workspace isolation documenting SQLite path-based open precondition.
+2. **10.2b — Market-state reconstructor & execution synchronizer:** `market_state.py`, `sync.py`, `adapter.py` + state-machine, `fail_on_gap` / `resync_on_snapshot`, and execution-time opportunity reconstruction tests.
+   - *Acceptance:* Invalid L2 state blocks execution under both policies; cross-exchange skew/staleness enforced; opportunities & risk freshly recalculated at execution time; consumed snapshot-gen liquidity tracked across executions.
+3. **10.2c — Checkpoint, digest, engine & CLI:** `checkpoint.py`, `digest.py`, `engine.py`, `cli.py`, `__main__.py` + crash-recovery, DB/checkpoint divergence, repeatability, and AST tests.
+   - *Acceptance:* Uninterrupted vs. resumed runs produce identical `financial_output_digest`; all divergence cases halt requiring operator intervention; zero regressions across full pytest suite; no schema/dependency changes.
 
 ---
 
